@@ -1,0 +1,338 @@
+namespace blood_amm
+
+/// Maximum unsigned 128-bit integer (`2^128 - 1`), matching Uniswap v3 `uint128` liquidity bounds.
+pub const MAX_U128: blood_u256.U256 = blood_u256.U256 {
+    w0: std.u64.MAX,
+    w1: std.u64.MAX,
+    w2: 0,
+    w3: 0,
+}
+
+/// Maximum unsigned 160-bit integer (`2^160 - 1`), matching Uniswap v3 `uint160` sqrt-price bounds.
+pub const MAX_U160: blood_u256.U256 = blood_u256.U256 {
+    w0: std.u64.MAX,
+    w1: std.u64.MAX,
+    w2: 0xFFFF_FFFFu64,
+    w3: 0,
+}
+
+/// Fixed-point `2^96` (`Q96`) scaling factor for Uniswap v3 `sqrtPriceX96`.
+pub const Q96: blood_u256.U256 = blood_u256.U256 {
+    w0: 0,
+    w1: 0x1_0000_0000u64,
+    w2: 0,
+    w3: 0,
+}
+
+/// Fixed-point `2^128` (`Q128`) scaling factor for Uniswap v3 `feeGrowthGlobalX128`.
+pub const Q128: blood_u256.U256 = blood_u256.U256 {
+    w0: 0,
+    w1: 0,
+    w2: 1,
+    w3: 0,
+}
+
+/// Fee denominator in hundredths of a basis point (`1_000_000 = 100%`).
+pub const FEE_DENOM_PIPS: u64 = 1_000_000
+
+/// Basis-point denominator (`10_000 = 100%`).
+pub const BPS_DENOM: u64 = 10_000
+
+/// Maximum protocol fee share of LP swap fees (`2_500 bps = 25%`, matching Uniswap v3).
+pub const MAX_PROTOCOL_FEE_BPS: u32 = 2_500u32
+
+/// Minimum Curve StableSwap amplification coefficient `A`.
+pub const MIN_AMP: u64 = 1
+
+/// Maximum Curve StableSwap amplification coefficient `A`.
+pub const MAX_AMP: u64 = 1_000_000
+
+/// Typed recoverable errors for CLMM, StableSwap, fixed-point math, and multi-hop routing.
+@derive(Copy, Eq, Hash, Show)
+pub enum Error {
+    InvalidTick
+    InvalidTickSpacing
+    TickNotAligned
+    TickOrderInvalid
+    InvalidSqrtPrice
+    PriceLimitOutOfBounds
+    ZeroLiquidity
+    InsufficientLiquidity
+    LiquidityOverflow
+    ZeroAmount
+    Overflow
+    Underflow
+    DivisionByZero
+    NotInitialized
+    AlreadyInitialized
+    InvalidFeeTier
+    InvalidProtocolFee
+    PositionNotFound
+    ConservationViolation
+    InvalidAmp
+    InvalidCoinCount
+    InvalidCoinIndex
+    SameCoin
+    ConvergenceFailure
+    SlippageExceeded
+    EmptyRoute
+    PoolNotFound
+    InvalidRouteHop
+}
+
+/// Canonical Uniswap v3 fee tiers with their standard tick spacings.
+@derive(Copy, Eq, Hash, Show)
+pub enum FeeTier {
+    /// 0.01% (`100` pips, tick spacing `1`).
+    Bps1
+    /// 0.05% (`500` pips, tick spacing `10`).
+    Bps5
+    /// 0.30% (`3000` pips, tick spacing `60`).
+    Bps30
+    /// 1.00% (`10000` pips, tick spacing `200`).
+    Bps100
+}
+
+/// Returns the fee rate in pips (`100`, `500`, `3000`, or `10000` out of `1_000_000`).
+@inline
+pub fn FeeTier.fee_pips(tier: FeeTier) -> u32 {
+    match tier {
+        .Bps1 => 100u32
+        .Bps5 => 500u32
+        .Bps30 => 3_000u32
+        .Bps100 => 10_000u32
+    }
+}
+
+/// Returns the canonical tick spacing (`1`, `10`, `60`, or `200`) for `tier`.
+@inline
+pub fn FeeTier.tick_spacing(tier: FeeTier) -> i32 {
+    match tier {
+        .Bps1 => 1i32
+        .Bps5 => 10i32
+        .Bps30 => 60i32
+        .Bps100 => 200i32
+    }
+}
+
+/// Constructs a canonical `FeeTier` from fee pips (`100`, `500`, `3000`, `10000`).
+pub fn FeeTier.from_fee_pips(pips: u32) -> FeeTier fails { Error } {
+    if pips == 100u32 {
+        return FeeTier.Bps1
+    }
+    if pips == 500u32 {
+        return FeeTier.Bps5
+    }
+    if pips == 3_000u32 {
+        return FeeTier.Bps30
+    }
+    if pips == 10_000u32 {
+        return FeeTier.Bps100
+    }
+    fail Error.InvalidFeeTier
+}
+
+/// Exact signed 128-bit liquidity delta (`±magnitude`, with canonical zero `negative == false`).
+@derive(Copy, Eq, Hash)
+pub struct SignedLiquidity {
+    pub magnitude: blood_u256.U256
+    pub negative: bool
+}
+
+/// Canonical zero signed liquidity.
+pub const SIGNED_LIQUIDITY_ZERO: SignedLiquidity = SignedLiquidity {
+    magnitude: blood_u256.ZERO,
+    negative: false,
+}
+
+/// Constructs a non-negative `SignedLiquidity`, validating `magnitude <= MAX_U128`.
+pub fn SignedLiquidity.from_positive(magnitude: blood_u256.U256) -> SignedLiquidity fails { Error } {
+    if blood_u256.gt(magnitude, MAX_U128) {
+        fail Error.LiquidityOverflow
+    }
+    SignedLiquidity { magnitude, negative: false }
+}
+
+/// Negates a `SignedLiquidity` while preserving canonical zero (`negative == false`).
+@inline
+pub fn SignedLiquidity.negate(v: SignedLiquidity) -> SignedLiquidity {
+    if v.magnitude.is_zero() {
+        return SIGNED_LIQUIDITY_ZERO
+    }
+    SignedLiquidity { magnitude: v.magnitude, negative: !v.negative }
+}
+
+/// Adds a signed delta to `base`, validating the resulting magnitude fits within `MAX_U128`.
+pub fn SignedLiquidity.add(a: SignedLiquidity, b: SignedLiquidity) -> SignedLiquidity fails { Error } {
+    if a.negative == b.negative {
+        let sum: blood_u256.U256 = blood_u256.checked_add(a.magnitude, b.magnitude) catch {
+            _ => fail Error.LiquidityOverflow
+        }
+        if blood_u256.gt(sum, MAX_U128) {
+            fail Error.LiquidityOverflow
+        }
+        if sum.is_zero() {
+            return SIGNED_LIQUIDITY_ZERO
+        }
+        return SignedLiquidity { magnitude: sum, negative: a.negative }
+    }
+    if blood_u256.ge(a.magnitude, b.magnitude) {
+        let diff: blood_u256.U256 = blood_u256.checked_sub(a.magnitude, b.magnitude) catch {
+            _ => fail Error.Underflow
+        }
+        if diff.is_zero() {
+            return SIGNED_LIQUIDITY_ZERO
+        }
+        return SignedLiquidity { magnitude: diff, negative: a.negative }
+    }
+    let diff: blood_u256.U256 = blood_u256.checked_sub(b.magnitude, a.magnitude) catch {
+        _ => fail Error.Underflow
+    }
+    SignedLiquidity { magnitude: diff, negative: b.negative }
+}
+
+/// Applies a signed `delta` to unsigned active liquidity `x` (`0 <= x + delta <= MAX_U128`).
+pub fn add_signed_liquidity(
+    x: blood_u256.U256,
+    delta: SignedLiquidity,
+) -> blood_u256.U256 fails { Error } {
+    if delta.magnitude.is_zero() {
+        return x
+    }
+    if delta.negative {
+        let res: blood_u256.U256 = blood_u256.checked_sub(x, delta.magnitude) catch {
+            _ => fail Error.Underflow
+        }
+        return res
+    }
+    let res: blood_u256.U256 = blood_u256.checked_add(x, delta.magnitude) catch {
+        _ => fail Error.LiquidityOverflow
+    }
+    if blood_u256.gt(res, MAX_U128) {
+        fail Error.LiquidityOverflow
+    }
+    res
+}
+
+/// Exact-input vs exact-output swap specification (eliminates transposable boolean flags).
+@derive(Copy, Eq, Hash, Show)
+pub enum SwapMode {
+    ExactIn
+    ExactOut
+}
+
+/// Per-tick accounting state in a `ClmmPool`.
+@derive(Eq)
+pub struct TickInfo {
+    pub tick: i32
+    pub liquidity_gross: blood_u256.U256
+    pub liquidity_net: SignedLiquidity
+    pub fee_growth_outside_0_x128: blood_u256.U256
+    pub fee_growth_outside_1_x128: blood_u256.U256
+    pub initialized: bool
+}
+
+/// Unique key identifying an LP position `(owner, tick_lower, tick_upper)`.
+@derive(Copy, Eq, Hash)
+pub struct PositionKey {
+    pub owner: u64
+    pub tick_lower: i32
+    pub tick_upper: i32
+}
+
+/// Liquidity position state tracked per `PositionKey`.
+@derive(Eq)
+pub struct Position {
+    pub liquidity: blood_u256.U256
+    pub fee_growth_inside_0_last_x128: blood_u256.U256
+    pub fee_growth_inside_1_last_x128: blood_u256.U256
+    pub tokens_owed_0: blood_u256.U256
+    pub tokens_owed_1: blood_u256.U256
+}
+
+/// Output of a single `compute_swap_step` iteration within one tick range.
+@derive(Eq)
+pub struct SwapStepResult {
+    pub sqrt_ratio_next_x96: blood_u256.U256
+    pub amount_in: blood_u256.U256
+    pub amount_out: blood_u256.U256
+    pub fee_amount: blood_u256.U256
+}
+
+/// Result of executing a swap against a `ClmmPool` or `StableSwapPool`.
+@derive(Eq)
+pub struct SwapResult {
+    pub amount_in: blood_u256.U256
+    pub amount_out: blood_u256.U256
+    pub fee_paid: blood_u256.U256
+    pub protocol_fee_paid: blood_u256.U256
+    pub sqrt_price_after_x96: blood_u256.U256
+    pub tick_after: i32
+    pub ticks_crossed: u32
+}
+
+/// Conservation and solvency proof report for a `ClmmPool`.
+@derive(Eq)
+pub struct PoolConservation {
+    pub reserve_0: blood_u256.U256
+    pub reserve_1: blood_u256.U256
+    pub total_owed_0: blood_u256.U256
+    pub total_owed_1: blood_u256.U256
+    pub total_uncollected_fees_0: blood_u256.U256
+    pub total_uncollected_fees_1: blood_u256.U256
+    pub total_principal_0: blood_u256.U256
+    pub total_principal_1: blood_u256.U256
+    pub protocol_fees_0: blood_u256.U256
+    pub protocol_fees_1: blood_u256.U256
+    pub active_liquidity: blood_u256.U256
+    pub surplus_0: blood_u256.U256
+    pub surplus_1: blood_u256.U256
+}
+
+/// Static configuration for a Curve StableSwap pool (`2` or `3` coins).
+@derive(Copy, Eq, Hash)
+pub struct StableSwapConfig {
+    pub coin_count: u64
+    pub amp: u64
+    pub fee_pips: u32
+    pub admin_fee_bps: u32
+}
+
+/// Conservation and invariant report for a `StableSwapPool`.
+@derive(Eq)
+pub struct StableSwapConservation {
+    pub invariant_d: blood_u256.U256
+    pub last_d: blood_u256.U256
+    pub balance_sum: blood_u256.U256
+    pub total_supply: blood_u256.U256
+}
+
+/// Pool engine variant for a single hop in a multi-hop route.
+@derive(Copy, Eq, Hash, Show)
+pub enum HopKind {
+    Clmm
+    StableSwap
+}
+
+/// Single deterministic hop in a multi-hop router path.
+@derive(Copy, Eq, Hash)
+pub struct RouteHop {
+    pub kind: HopKind
+    pub pool_id: u64
+    /// For `HopKind.Clmm`: `true` swaps token0 -> token1; `false` swaps token1 -> token0.
+    pub zero_for_one: bool
+    /// Optional CLMM sqrt-price limit (`ZERO` uses canonical full-range limit).
+    pub sqrt_price_limit_x96: blood_u256.U256
+    /// For `HopKind.StableSwap`: input coin index (`0..coin_count`).
+    pub coin_in: u64
+    /// For `HopKind.StableSwap`: output coin index (`0..coin_count`, `!= coin_in`).
+    pub coin_out: u64
+}
+
+/// Result of quoting or executing a multi-hop swap route.
+pub struct QuoteResult {
+    pub amount_in: blood_u256.U256
+    pub amount_out: blood_u256.U256
+    pub hop_fees: Vec<blood_u256.U256>
+    pub hop_outputs: Vec<blood_u256.U256>
+}

@@ -1,0 +1,221 @@
+namespace blood_amm
+
+// Exact Uniswap v3 TickMath (`MIN_TICK = -887272`, `MAX_TICK = 887272`).
+// Pure 256-bit fixed-point integer arithmetic — zero floating point, bit-for-bit exact.
+
+/// Minimum valid Uniswap v3 tick (`-887272`).
+pub const MIN_TICK: i32 = -887_272i32
+
+/// Maximum valid Uniswap v3 tick (`887272`).
+pub const MAX_TICK: i32 = 887_272i32
+
+/// Exact minimum sqrt price Q64.96 (`get_sqrt_ratio_at_tick(MIN_TICK) = 4295128739`).
+pub const MIN_SQRT_RATIO: blood_u256.U256 = blood_u256.U256 {
+    w0: 4_295_128_739u64,
+    w1: 0,
+    w2: 0,
+    w3: 0,
+}
+
+/// Exact maximum sqrt price Q64.96
+/// (`get_sqrt_ratio_at_tick(MAX_TICK) = 1461446703485210103287273052203988822378723970342`).
+pub const MAX_SQRT_RATIO: blood_u256.U256 = blood_u256.U256 {
+    w0: 0x5d95_1d52_6398_8d26u64,
+    w1: 0xefd1_fc6a_5064_8849u64,
+    w2: 0x0000_0000_fffd_8963u64,
+    w3: 0,
+}
+
+/// Exact Uniswap v3 `get_sqrt_ratio_at_tick` bit-decomposition magic constants (`Q128`).
+priv const MAGIC_0: blood_u256.U256 = blood_u256.U256 { w0: 0xaa2d_162d_1a59_4001u64, w1: 0xfffc_b933_bd6f_ad37u64, w2: 0, w3: 0 }
+priv const MAGIC_1: blood_u256.U256 = blood_u256.U256 { w0: 0x59a4_6990_580e_213au64, w1: 0xfff9_7272_373d_4132u64, w2: 0, w3: 0 }
+priv const MAGIC_2: blood_u256.U256 = blood_u256.U256 { w0: 0xef12_357c_f3c7_fdccu64, w1: 0xfff2_e50f_5f65_6932u64, w2: 0, w3: 0 }
+priv const MAGIC_3: blood_u256.U256 = blood_u256.U256 { w0: 0x1c36_24ea_a094_1cd0u64, w1: 0xffe5_caca_7e10_e4e6u64, w2: 0, w3: 0 }
+priv const MAGIC_4: blood_u256.U256 = blood_u256.U256 { w0: 0xc9db_5883_5c92_6644u64, w1: 0xffcb_9843_d60f_6159u64, w2: 0, w3: 0 }
+priv const MAGIC_5: blood_u256.U256 = blood_u256.U256 { w0: 0x472e_6896_dfb2_54c0u64, w1: 0xff97_3b41_fa98_c081u64, w2: 0, w3: 0 }
+priv const MAGIC_6: blood_u256.U256 = blood_u256.U256 { w0: 0x43ec_78b3_26b5_2861u64, w1: 0xff2e_a164_66c9_6a38u64, w2: 0, w3: 0 }
+priv const MAGIC_7: blood_u256.U256 = blood_u256.U256 { w0: 0x11c4_61f1_969c_3053u64, w1: 0xfe5d_ee04_6a99_a2a8u64, w2: 0, w3: 0 }
+priv const MAGIC_8: blood_u256.U256 = blood_u256.U256 { w0: 0xdcff_c83b_479a_a3a4u64, w1: 0xfcbe_86c7_900a_88aeu64, w2: 0, w3: 0 }
+priv const MAGIC_9: blood_u256.U256 = blood_u256.U256 { w0: 0x6f2b_074c_f781_5e54u64, w1: 0xf987_a725_3ac4_1317u64, w2: 0, w3: 0 }
+priv const MAGIC_10: blood_u256.U256 = blood_u256.U256 { w0: 0x940c_7a39_8e4b_70f3u64, w1: 0xf339_2b08_22b7_0005u64, w2: 0, w3: 0 }
+priv const MAGIC_11: blood_u256.U256 = blood_u256.U256 { w0: 0x43b2_9c7f_a6e8_89d9u64, w1: 0xe715_9475_a2c2_9b74u64, w2: 0, w3: 0 }
+priv const MAGIC_12: blood_u256.U256 = blood_u256.U256 { w0: 0x845a_d8f7_92aa_5825u64, w1: 0xd097_f3bd_fd20_22b8u64, w2: 0, w3: 0 }
+priv const MAGIC_13: blood_u256.U256 = blood_u256.U256 { w0: 0x8a65_dc1f_90e0_61e5u64, w1: 0xa9f7_4646_2d87_0fdfu64, w2: 0, w3: 0 }
+priv const MAGIC_14: blood_u256.U256 = blood_u256.U256 { w0: 0x90bb_3df6_2baf_32f7u64, w1: 0x70d8_69a1_56d2_a1b8u64, w2: 0, w3: 0 }
+priv const MAGIC_15: blood_u256.U256 = blood_u256.U256 { w0: 0x8123_1505_542f_cfa6u64, w1: 0x31be_135f_97d0_8fd9u64, w2: 0, w3: 0 }
+priv const MAGIC_16: blood_u256.U256 = blood_u256.U256 { w0: 0xc677_de54_f3e9_9bc9u64, w1: 0x09aa_508b_5b7a_84e1u64, w2: 0, w3: 0 }
+priv const MAGIC_17: blood_u256.U256 = blood_u256.U256 { w0: 0x6699_c329_225e_e604u64, w1: 0x005d_6af8_dedb_8119u64, w2: 0, w3: 0 }
+priv const MAGIC_18: blood_u256.U256 = blood_u256.U256 { w0: 0x1ea9_2604_1bed_fe98u64, w1: 0x0000_2216_e584_f5fau64, w2: 0, w3: 0 }
+priv const MAGIC_19: blood_u256.U256 = blood_u256.U256 { w0: 0x91f7_dc42_444e_8fa2u64, w1: 0x0000_0000_048a_1703u64, w2: 0, w3: 0 }
+
+/// `255738958999603826347141` (`0x3627a301d71055774c85`) = `floor(2^64 / log2(sqrt(1.0001)))`.
+priv const LOG_SQRT_10001_MUL: blood_u256.U256 = blood_u256.U256 {
+    w0: 0xa301_d710_5577_4c85u64,
+    w1: 0x0000_0000_0000_3627u64,
+    w2: 0,
+    w3: 0,
+}
+
+/// `3402992956809132418596140100660247210`.
+priv const TICK_LOW_OFFSET: blood_u256.U256 = blood_u256.U256 {
+    w0: 0x5af0_12a1_9d00_3aaau64,
+    w1: 0x028f_6481_ab7f_045au64,
+    w2: 0,
+    w3: 0,
+}
+
+/// `291339464771989622907027621153398088495`.
+priv const TICK_HI_OFFSET: blood_u256.U256 = blood_u256.U256 {
+    w0: 0x455e_2607_99a0_632fu64,
+    w1: 0xdb2d_f09e_8195_9a81u64,
+    w2: 0,
+    w3: 0,
+}
+
+/// Multiplies `ratio` (`<= 2^128`) by `magic` (`< 2^128`) and returns `(ratio * magic) >> 128`.
+@inline
+priv fn mul_shr128(ratio: blood_u256.U256, magic: blood_u256.U256) -> blood_u256.U256 {
+    let prod: blood_u256.U256 = blood_u256.wrapping_mul(ratio, magic)
+    blood_u256.U256 { w0: prod.w2, w1: prod.w3, w2: 0, w3: 0 }
+}
+
+/// Bit-for-bit exact Uniswap v3 `TickMath.getSqrtRatioAtTick(tick)`.
+/// Computes `sqrt(1.0001^tick) * 2^96` in Q64.96 fixed-point representation.
+/// Fails with `Error.InvalidTick` if `tick < MIN_TICK` or `tick > MAX_TICK`.
+pub fn get_sqrt_ratio_at_tick(tick: i32) -> blood_u256.U256 fails { Error } {
+    if tick < MIN_TICK || tick > MAX_TICK {
+        fail Error.InvalidTick
+    }
+    let abs_tick: u64 = if tick < 0i32 {
+        (-(tick.to_i64())).to_u64()
+    } else {
+        tick.to_i64().to_u64()
+    }
+
+    let ratio: blood_u256.U256 = if (abs_tick & 0x1u64) != 0 {
+        MAGIC_0
+    } else {
+        Q128
+    }
+
+    if (abs_tick & 0x2u64) != 0 { ratio = mul_shr128(ratio, MAGIC_1) }
+    if (abs_tick & 0x4u64) != 0 { ratio = mul_shr128(ratio, MAGIC_2) }
+    if (abs_tick & 0x8u64) != 0 { ratio = mul_shr128(ratio, MAGIC_3) }
+    if (abs_tick & 0x10u64) != 0 { ratio = mul_shr128(ratio, MAGIC_4) }
+    if (abs_tick & 0x20u64) != 0 { ratio = mul_shr128(ratio, MAGIC_5) }
+    if (abs_tick & 0x40u64) != 0 { ratio = mul_shr128(ratio, MAGIC_6) }
+    if (abs_tick & 0x80u64) != 0 { ratio = mul_shr128(ratio, MAGIC_7) }
+    if (abs_tick & 0x100u64) != 0 { ratio = mul_shr128(ratio, MAGIC_8) }
+    if (abs_tick & 0x200u64) != 0 { ratio = mul_shr128(ratio, MAGIC_9) }
+    if (abs_tick & 0x400u64) != 0 { ratio = mul_shr128(ratio, MAGIC_10) }
+    if (abs_tick & 0x800u64) != 0 { ratio = mul_shr128(ratio, MAGIC_11) }
+    if (abs_tick & 0x1000u64) != 0 { ratio = mul_shr128(ratio, MAGIC_12) }
+    if (abs_tick & 0x2000u64) != 0 { ratio = mul_shr128(ratio, MAGIC_13) }
+    if (abs_tick & 0x4000u64) != 0 { ratio = mul_shr128(ratio, MAGIC_14) }
+    if (abs_tick & 0x8000u64) != 0 { ratio = mul_shr128(ratio, MAGIC_15) }
+    if (abs_tick & 0x10000u64) != 0 { ratio = mul_shr128(ratio, MAGIC_16) }
+    if (abs_tick & 0x20000u64) != 0 { ratio = mul_shr128(ratio, MAGIC_17) }
+    if (abs_tick & 0x40000u64) != 0 { ratio = mul_shr128(ratio, MAGIC_18) }
+    if (abs_tick & 0x80000u64) != 0 { ratio = mul_shr128(ratio, MAGIC_19) }
+
+    if tick > 0i32 {
+        ratio = blood_u256.evm_div(blood_u256.MAX, ratio)
+    }
+
+    // Shift right by 32 bits, rounding up if any low 32 bits are non-zero.
+    let shifted: blood_u256.U256 = blood_u256.shr(blood_u256.U256.from_u64(32), ratio)
+    if (ratio.w0 & 0xFFFF_FFFFu64) != 0 {
+        return blood_u256.wrapping_add(shifted, blood_u256.ONE)
+    }
+    shifted
+}
+
+/// Converts a signed two's-complement `U256` tick value in `[MIN_TICK - 1, MAX_TICK + 1]` into `i32`.
+@inline
+priv fn i256_to_tick_i32(v: blood_u256.U256) -> i32 {
+    if v.is_negative_i256() {
+        let mag: u64 = blood_u256.wrapping_sub(blood_u256.ZERO, v).w0
+        return -(mag.to_i64().to_i32())
+    }
+    v.w0.to_i64().to_i32()
+}
+
+/// Bit-for-bit exact Uniswap v3 `TickMath.getTickAtSqrtRatio(sqrtPriceX96)`.
+/// Returns the greatest tick `t` such that
+/// `get_sqrt_ratio_at_tick(t) <= sqrt_price_x96 < get_sqrt_ratio_at_tick(t + 1)`.
+/// Fails with `Error.InvalidSqrtPrice` if `sqrt_price_x96 < MIN_SQRT_RATIO`
+/// or `sqrt_price_x96 >= MAX_SQRT_RATIO`.
+pub fn get_tick_at_sqrt_ratio(sqrt_price_x96: blood_u256.U256) -> i32 fails { Error } {
+    if blood_u256.lt(sqrt_price_x96, MIN_SQRT_RATIO) || blood_u256.ge(sqrt_price_x96, MAX_SQRT_RATIO) {
+        fail Error.InvalidSqrtPrice
+    }
+
+    let ratio: blood_u256.U256 = blood_u256.shl(blood_u256.U256.from_u64(32), sqrt_price_x96)
+    let msb: u64 = ratio.bit_len() - 1
+
+    let r: blood_u256.U256 = if msb >= 128 {
+        blood_u256.shr(blood_u256.U256.from_u64(msb - 127), ratio)
+    } else {
+        blood_u256.shl(blood_u256.U256.from_u64(127 - msb), ratio)
+    }
+
+    // Signed Q64.64 `log_2 = (msb - 128) << 64` represented as two's-complement 256-bit integer.
+    let log_2: blood_u256.U256 = if msb >= 128 {
+        blood_u256.U256 { w0: 0, w1: msb - 128, w2: 0, w3: 0 }
+    } else {
+        let neg_mag: blood_u256.U256 = blood_u256.U256 { w0: 0, w1: 128 - msb, w2: 0, w3: 0 }
+        blood_u256.wrapping_sub(blood_u256.ZERO, neg_mag)
+    }
+
+    // 14 iterations of binary log2 refinement (`bit = 63` down to `50`).
+    let bit_pos: u64 = 63
+    for _ in 0..14 {
+        let sq: blood_u256.U256 = blood_u256.wrapping_mul(r, r)
+        r = blood_u256.shr(blood_u256.U256.from_u64(127), sq)
+        let f: u64 = r.w2 & 1u64
+        if f != 0 {
+            log_2 = blood_u256.U256 {
+                w0: log_2.w0 | (1u64 << bit_pos),
+                w1: log_2.w1,
+                w2: log_2.w2,
+                w3: log_2.w3,
+            }
+            r = blood_u256.shr(blood_u256.ONE, r)
+        }
+        bit_pos -= 1
+    }
+
+    let log_sqrt10001: blood_u256.U256 = blood_u256.wrapping_mul(log_2, LOG_SQRT_10001_MUL)
+    let low_shifted: blood_u256.U256 = blood_u256.sar(
+        blood_u256.U256.from_u64(128),
+        blood_u256.wrapping_sub(log_sqrt10001, TICK_LOW_OFFSET),
+    )
+    let hi_shifted: blood_u256.U256 = blood_u256.sar(
+        blood_u256.U256.from_u64(128),
+        blood_u256.wrapping_add(log_sqrt10001, TICK_HI_OFFSET),
+    )
+
+    let tick_low: i32 = i256_to_tick_i32(low_shifted)
+    let tick_hi: i32 = i256_to_tick_i32(hi_shifted)
+    if tick_low == tick_hi {
+        return tick_low
+    }
+    let ratio_hi: blood_u256.U256 = get_sqrt_ratio_at_tick(tick_hi)?
+    if blood_u256.le(ratio_hi, sqrt_price_x96) {
+        return tick_hi
+    }
+    tick_low
+}
+
+/// Canonical Uniswap v3 `Tick.tickSpacingToMaxLiquidityPerTick(tickSpacing)`.
+/// Computes `floor(MAX_U128 / num_valid_ticks)` so that active liquidity can never
+/// overflow `MAX_U128` even if every aligned tick in `[MIN_TICK, MAX_TICK]` holds max liquidity.
+/// Fails with `Error.InvalidTickSpacing` if `tick_spacing <= 0` or `tick_spacing > MAX_TICK`.
+pub fn max_liquidity_per_tick(tick_spacing: i32) -> blood_u256.U256 fails { Error } {
+    if tick_spacing <= 0i32 || tick_spacing > MAX_TICK {
+        fail Error.InvalidTickSpacing
+    }
+    let max_multiple: u64 = (MAX_TICK / tick_spacing).to_i64().to_u64()
+    let num_valid_ticks: u64 = (max_multiple * 2) + 1
+    blood_u256.evm_div(MAX_U128, blood_u256.U256.from_u64(num_valid_ticks))
+}

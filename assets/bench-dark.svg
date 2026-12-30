@@ -1,0 +1,66 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="920" height="392" viewBox="0 0 920 392">
+  <defs>
+    <linearGradient id="bb_dark" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#dc2626"/>
+      <stop offset="100%" stop-color="#ef4444"/>
+    </linearGradient>
+  </defs>
+  <rect x="0.5" y="0.5" width="919" height="391" rx="12" fill="#0d1117" stroke="#21262d" stroke-width="1"/>
+  <rect x="1" y="1" width="918" height="64" rx="11" fill="#161b22"/>
+  <circle cx="28" cy="26" r="5" fill="#ef4444"/>
+  <text x="42" y="31" font-family="-apple-system, BlinkMacSystemFont, Inter, sans-serif" font-size="16" font-weight="700" fill="#f0f6fc">blood-amm (-O3) vs Rust 1.100.1 (-O3, lto=fat, target-cpu=native)</text>
+  <text x="42" y="50" font-family="SF Mono, Menlo, ui-monospace, monospace" font-size="11.5" fill="#8b949e">Apple M4 Max · strict 1:1 U256/U512 Knuth D parity · bit-for-bit MATCH · lower is faster</text>
+  <rect x="688" y="19" width="12" height="12" rx="3" fill="#ef4444"/>
+  <text x="705" y="29" font-family="SF Mono, Menlo, ui-monospace, monospace" font-size="11" fill="#f0f6fc">blood-amm</text>
+  <rect x="786" y="19" width="12" height="12" rx="3" fill="#30363d"/>
+  <text x="803" y="29" font-family="SF Mono, Menlo, ui-monospace, monospace" font-size="11" fill="#8b949e">rustc -O3</text>
+
+  <line x1="24" y1="78" x2="896" y2="78" stroke="#21262d" stroke-width="1"/>
+  <text x="24" y="102" font-family="SF Mono, Menlo, ui-monospace, monospace" font-size="13.5" font-weight="700" fill="#f0f6fc">clmm_multi_tick_swap</text>
+  <text x="24" y="120" font-family="-apple-system, BlinkMacSystemFont, Inter, sans-serif" font-size="11.5" fill="#8b949e">7 LP bands · 5 ticks crossed · MATCH</text>
+  <rect x="285" y="89" width="490" height="18" rx="4" fill="#161b22"/>
+  <rect x="285" y="89" width="364" height="18" rx="4" fill="url(#bb_dark)"/>
+  <text x="295" y="102" font-family="SF Mono, Menlo, ui-monospace, monospace" font-size="11" font-weight="700" fill="#ffffff">1,348 ns  (blood-amm -O3)</text>
+  <rect x="285" y="112" width="490" height="16" rx="4" fill="#161b22"/>
+  <rect x="285" y="112" width="490" height="16" rx="4" fill="#30363d"/>
+  <text x="295" y="124" font-family="SF Mono, Menlo, ui-monospace, monospace" font-size="10.5" fill="#f0f6fc" opacity="0.92">1,814 ns  (rustc 1.100.1 -O3)</text>
+  <rect x="790" y="96" width="106" height="26" rx="6" fill="#12261e" stroke="#238636" stroke-width="1"/>
+  <text x="843" y="113" text-anchor="middle" font-family="SF Mono, Menlo, ui-monospace, monospace" font-size="11.5" font-weight="700" fill="#7ee787">0.74x faster</text>
+
+  <line x1="24" y1="144" x2="896" y2="144" stroke="#21262d" stroke-width="1"/>
+  <text x="24" y="168" font-family="SF Mono, Menlo, ui-monospace, monospace" font-size="13.5" font-weight="700" fill="#f0f6fc">stableswap_3pool_exchange</text>
+  <text x="24" y="186" font-family="-apple-system, BlinkMacSystemFont, Inter, sans-serif" font-size="11.5" fill="#8b949e">3-coin Newton-Raphson A=200 · MATCH</text>
+  <rect x="285" y="155" width="490" height="18" rx="4" fill="#161b22"/>
+  <rect x="285" y="155" width="490" height="18" rx="4" fill="url(#bb_dark)"/>
+  <text x="295" y="168" font-family="SF Mono, Menlo, ui-monospace, monospace" font-size="11" font-weight="700" fill="#ffffff">1,524 ns  (blood-amm -O3)</text>
+  <rect x="285" y="178" width="490" height="16" rx="4" fill="#161b22"/>
+  <rect x="285" y="178" width="460" height="16" rx="4" fill="#30363d"/>
+  <text x="295" y="190" font-family="SF Mono, Menlo, ui-monospace, monospace" font-size="10.5" fill="#f0f6fc" opacity="0.92">1,432 ns  (rustc 1.100.1 -O3)</text>
+  <rect x="790" y="162" width="106" height="26" rx="6" fill="#1c1f26" stroke="#484f58" stroke-width="1"/>
+  <text x="843" y="179" text-anchor="middle" font-family="SF Mono, Menlo, ui-monospace, monospace" font-size="11.5" font-weight="700" fill="#c9d1d9">1.06x</text>
+
+  <line x1="24" y1="210" x2="896" y2="210" stroke="#21262d" stroke-width="1"/>
+  <text x="24" y="234" font-family="SF Mono, Menlo, ui-monospace, monospace" font-size="13.5" font-weight="700" fill="#f0f6fc">tick_math_roundtrip_100</text>
+  <text x="24" y="252" font-family="-apple-system, BlinkMacSystemFont, Inter, sans-serif" font-size="11.5" fill="#8b949e">100x Q64.96 tick ↔ sqrtPrice · MATCH</text>
+  <rect x="285" y="221" width="490" height="18" rx="4" fill="#161b22"/>
+  <rect x="285" y="221" width="490" height="18" rx="4" fill="url(#bb_dark)"/>
+  <text x="295" y="234" font-family="SF Mono, Menlo, ui-monospace, monospace" font-size="11" font-weight="700" fill="#ffffff">17.26 µs  (blood-amm -O3)</text>
+  <rect x="285" y="244" width="490" height="16" rx="4" fill="#161b22"/>
+  <rect x="285" y="244" width="429" height="16" rx="4" fill="#30363d"/>
+  <text x="295" y="256" font-family="SF Mono, Menlo, ui-monospace, monospace" font-size="10.5" fill="#f0f6fc" opacity="0.92">15.10 µs  (rustc 1.100.1 -O3)</text>
+  <rect x="790" y="228" width="106" height="26" rx="6" fill="#1c1f26" stroke="#484f58" stroke-width="1"/>
+  <text x="843" y="245" text-anchor="middle" font-family="SF Mono, Menlo, ui-monospace, monospace" font-size="11.5" font-weight="700" fill="#c9d1d9">1.14x</text>
+
+  <line x1="24" y1="276" x2="896" y2="276" stroke="#21262d" stroke-width="1"/>
+  <text x="24" y="300" font-family="SF Mono, Menlo, ui-monospace, monospace" font-size="13.5" font-weight="700" fill="#f0f6fc">router_3hop_swap</text>
+  <text x="24" y="318" font-family="-apple-system, BlinkMacSystemFont, Inter, sans-serif" font-size="11.5" fill="#8b949e">CLMM → StableSwap → CLMM · atomic</text>
+  <rect x="285" y="289" width="490" height="20" rx="4" fill="#161b22"/>
+  <rect x="285" y="289" width="352" height="20" rx="4" fill="url(#bb_dark)"/>
+  <text x="295" y="303" font-family="SF Mono, Menlo, ui-monospace, monospace" font-size="11" font-weight="700" fill="#ffffff">3.23 µs  (blood-amm -O3 · 1.9 MiB RSS)</text>
+  <text x="285" y="324" font-family="SF Mono, Menlo, ui-monospace, monospace" font-size="10.5" fill="#8b949e">Mixed 3-hop Blood router benchmark (deep-cloned atomic staging)</text>
+  <rect x="790" y="294" width="106" height="26" rx="6" fill="#231317" stroke="#991b1b" stroke-width="1"/>
+  <text x="843" y="311" text-anchor="middle" font-family="SF Mono, Menlo, ui-monospace, monospace" font-size="11.5" font-weight="700" fill="#fca5a5">1.9 MiB RSS</text>
+
+  <line x1="24" y1="354" x2="896" y2="354" stroke="#21262d" stroke-width="1"/>
+  <text x="24" y="376" font-family="SF Mono, Menlo, ui-monospace, monospace" font-size="10.5" fill="#8b949e">Bit-for-bit golden output parity across TickMath, CLMM &amp; StableSwap · Reproducible via ./bench/compare/run.sh</text>
+</svg>

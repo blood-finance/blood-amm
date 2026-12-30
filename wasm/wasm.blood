@@ -1,0 +1,228 @@
+namespace blood_amm_wasm
+
+/// Zero-import C-ABI status codes returned by exported WebAssembly entrypoints.
+pub const STATUS_OK: u32 = 0u32
+pub const STATUS_INVALID_TICK: u32 = 1u32
+pub const STATUS_INVALID_SQRT_PRICE: u32 = 2u32
+pub const STATUS_INVALID_INPUT: u32 = 3u32
+pub const STATUS_INSUFFICIENT_LIQUIDITY: u32 = 4u32
+pub const STATUS_OVERFLOW: u32 = 5u32
+pub const STATUS_CONSERVATION_VIOLATION: u32 = 6u32
+pub const STATUS_CONVERGENCE_FAILURE: u32 = 7u32
+pub const STATUS_BUFFER_TOO_SMALL: u32 = 8u32
+
+priv fn error_to_status(e: blood_amm.Error) -> u32 {
+    match e {
+        .InvalidTick | .InvalidTickSpacing | .TickNotAligned | .TickOrderInvalid => STATUS_INVALID_TICK
+        .InvalidSqrtPrice | .PriceLimitOutOfBounds => STATUS_INVALID_SQRT_PRICE
+        .ZeroLiquidity | .InsufficientLiquidity => STATUS_INSUFFICIENT_LIQUIDITY
+        .Overflow | .Underflow | .LiquidityOverflow | .DivisionByZero => STATUS_OVERFLOW
+        .ConservationViolation => STATUS_CONSERVATION_VIOLATION
+        .ConvergenceFailure => STATUS_CONVERGENCE_FAILURE
+        _ => STATUS_INVALID_INPUT
+    }
+}
+
+priv fn push_u64_dec(mut buf: std.bytes.Bytes, v: u64) {
+    if v == 0 {
+        buf.push_byte('0')
+        return
+    }
+    let digits: [u8; 20] = [0u8; 20]
+    let count: u64 = 0
+    let cur: u64 = v
+    for _ in 0..20 {
+        if cur == 0 {
+            break
+        }
+        digits[count] = (48u64 + (cur % 10)).to_u8()
+        cur = cur / 10
+        count += 1
+    }
+    for step in 0..count {
+        buf.push_byte(digits[count - 1 - step])
+    }
+}
+
+priv fn push_i32_dec(mut buf: std.bytes.Bytes, v: i32) {
+    if v < 0i32 {
+        buf.push_byte('-')
+        push_u64_dec(mut buf, (-(v.to_i64())).to_u64())
+        return
+    }
+    push_u64_dec(mut buf, v.to_i64().to_u64())
+}
+
+priv fn write_out_buf(json: std.bytes.Bytes, mut out_buf: [u8], mut out_len: u32) -> u32 {
+    let raw: [u8] = json.view_of()
+    let total: u64 = raw.len()
+    out_len = if total > std.u32.MAX.to_u64() { std.u32.MAX } else { total.to_u32() }
+    if total > out_buf.len() {
+        return STATUS_BUFFER_TOO_SMALL
+    }
+    for i in 0..total {
+        out_buf[i] = raw[i]
+    }
+    STATUS_OK
+}
+
+/// Converts a Uniswap v3 tick (`-887272..=887272`) into its exact Q64.96 `sqrtPriceX96`
+/// written as four little-endian `u64` limbs into `out_limbs[0..4]`.
+/// Returns `0` (`STATUS_OK`) on success, or a non-zero status code on error.
+@export("wasm_tick_to_sqrt_price")
+pub fn wasm_tick_to_sqrt_price(tick: i32, mut out_limbs: [u64]) -> u32 {
+    if out_limbs.len() < 4 {
+        return STATUS_BUFFER_TOO_SMALL
+    }
+    let sp: blood_u256.U256 = blood_amm.get_sqrt_ratio_at_tick(tick) catch {
+        e => return error_to_status(e)
+    }
+    out_limbs[0] = sp.w0
+    out_limbs[1] = sp.w1
+    out_limbs[2] = sp.w2
+    out_limbs[3] = sp.w3
+    STATUS_OK
+}
+
+/// Converts a Q64.96 `sqrtPriceX96` given as four little-endian `u64` limbs `(w0..w3)`
+/// into its exact Uniswap v3 tick stored in `out_tick`.
+/// Returns `0` (`STATUS_OK`) on success, or a non-zero status code on error.
+@export("wasm_sqrt_price_to_tick")
+pub fn wasm_sqrt_price_to_tick(
+    w0: u64,
+    w1: u64,
+    w2: u64,
+    w3: u64,
+    mut out_tick: i32,
+) -> u32 {
+    let sp: blood_u256.U256 = blood_u256.U256.from_limbs(w0, w1, w2, w3)
+    let tick: i32 = blood_amm.get_tick_at_sqrt_ratio(sp) catch {
+        e => return error_to_status(e)
+    }
+    out_tick = tick
+    STATUS_OK
+}
+
+/// Quotes an exact-input CLMM swap on a single-position pool initialized at `initial_tick`,
+/// writing a deterministic UTF-8 JSON report into `out_buf` (with total byte length in `out_len`).
+@export("wasm_clmm_quote_swap")
+pub fn wasm_clmm_quote_swap(
+    initial_tick: i32,
+    fee_pips: u32,
+    tick_lower: i32,
+    tick_upper: i32,
+    liquidity: u64,
+    zero_for_one: u32,
+    amount_in: u64,
+    mut out_buf: [u8],
+    mut out_len: u32,
+) -> u32 {
+    out_len = 0u32
+    let tier: blood_amm.FeeTier = blood_amm.FeeTier.from_fee_pips(fee_pips) catch {
+        e => return error_to_status(e)
+    }
+    let pool: blood_amm.ClmmPool = blood_amm.ClmmPool.new(tier, 0u32) catch {
+        e => return error_to_status(e)
+    }
+    let init_sqrt: blood_u256.U256 = blood_amm.get_sqrt_ratio_at_tick(initial_tick) catch {
+        e => return error_to_status(e)
+    }
+    pool.initialize(init_sqrt) catch {
+        e => return error_to_status(e)
+    }
+    let (_m0, _m1) = pool.mint(1, tick_lower, tick_upper, blood_u256.U256.from_u64(liquidity)) catch {
+        e => return error_to_status(e)
+    }
+
+    let zfo: bool = zero_for_one != 0u32
+    let limit: blood_u256.U256 = if zfo {
+        blood_u256.wrapping_add(blood_amm.MIN_SQRT_RATIO, blood_u256.ONE)
+    } else {
+        blood_u256.wrapping_sub(blood_amm.MAX_SQRT_RATIO, blood_u256.ONE)
+    }
+    let res: blood_amm.SwapResult = pool.swap(
+        zfo,
+        blood_u256.U256.from_u64(amount_in),
+        blood_amm.SwapMode.ExactIn,
+        limit,
+    ) catch {
+        e => return error_to_status(e)
+    }
+    let _cons: blood_amm.PoolConservation = pool.verify_conservation() catch {
+        e => return error_to_status(e)
+    }
+
+    let json: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256)
+    json.push_str("{\"status\":0,\"amount_in\":\"")
+    json.push_str(res.amount_in.to_dec())
+    json.push_str("\",\"amount_out\":\"")
+    json.push_str(res.amount_out.to_dec())
+    json.push_str("\",\"fee_paid\":\"")
+    json.push_str(res.fee_paid.to_dec())
+    json.push_str("\",\"sqrt_price_after_x96\":\"")
+    json.push_str(res.sqrt_price_after_x96.to_dec())
+    json.push_str("\",\"tick_after\":")
+    push_i32_dec(mut json, res.tick_after)
+    json.push_str(",\"ticks_crossed\":")
+    push_u64_dec(mut json, res.ticks_crossed.to_u64())
+    json.push_str(",\"conservation_ok\":true}")
+    write_out_buf(json, mut out_buf, mut out_len)
+}
+
+/// Quotes a 2-coin or 3-coin Curve StableSwap exchange with exact Newton-Raphson solver,
+/// verifying `D_after >= D_before` and writing a deterministic UTF-8 JSON report into `out_buf`.
+@export("wasm_stableswap_quote")
+pub fn wasm_stableswap_quote(
+    balances: [u64],
+    amp: u64,
+    fee_pips: u32,
+    coin_in: u64,
+    coin_out: u64,
+    dx: u64,
+    mut out_buf: [u8],
+    mut out_len: u32,
+) -> u32 {
+    out_len = 0u32
+    let n: u64 = balances.len()
+    let cfg: blood_amm.StableSwapConfig = blood_amm.StableSwapConfig {
+        coin_count: n,
+        amp,
+        fee_pips,
+        admin_fee_bps: 5_000u32,
+    }
+    let pool: blood_amm.StableSwapPool = blood_amm.StableSwapPool.new(cfg) catch {
+        e => return error_to_status(e)
+    }
+    let init_bals: Vec<blood_u256.U256> = Vec.with_capacity<blood_u256.U256>(n)
+    for k in 0..n {
+        init_bals.push(blood_u256.U256.from_u64(balances[k]))
+    }
+    let d_before: blood_u256.U256 = pool.add_liquidity(init_bals, blood_u256.ZERO) catch {
+        e => return error_to_status(e)
+    }
+    let res: blood_amm.SwapResult = pool.exchange(
+        coin_in,
+        coin_out,
+        blood_u256.U256.from_u64(dx),
+        blood_u256.ZERO,
+    ) catch {
+        e => return error_to_status(e)
+    }
+    let cons: blood_amm.StableSwapConservation = pool.verify_conservation() catch {
+        e => return error_to_status(e)
+    }
+
+    let json: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256)
+    json.push_str("{\"status\":0,\"amount_in\":\"")
+    json.push_str(res.amount_in.to_dec())
+    json.push_str("\",\"amount_out\":\"")
+    json.push_str(res.amount_out.to_dec())
+    json.push_str("\",\"fee_paid\":\"")
+    json.push_str(res.fee_paid.to_dec())
+    json.push_str("\",\"d_before\":\"")
+    json.push_str(d_before.to_dec())
+    json.push_str("\",\"d_after\":\"")
+    json.push_str(cons.invariant_d.to_dec())
+    json.push_str("\",\"conservation_ok\":true}")
+    write_out_buf(json, mut out_buf, mut out_len)
+}

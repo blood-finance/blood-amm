@@ -1,0 +1,5 @@
+.blood/
+target/
+*.wasm
+blood-amm
+bench/compare/rust_amm/target/

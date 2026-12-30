@@ -1,0 +1,219 @@
+namespace blood_amm_wasm
+
+priv fn bytes_contains(buf: [u8], len: u64, needle: str) -> bool {
+    let n: [u8] = needle
+    if n.len() == 0 || n.len() > len {
+        return false
+    }
+    let limit: u64 = len - n.len() + 1
+    for i in 0..limit {
+        let matched: bool = true
+        for j in 0..n.len() {
+            if buf[i + j] != n[j] {
+                matched = false
+                break
+            }
+        }
+        if matched {
+            return true
+        }
+    }
+    false
+}
+
+test "wasm_tick_roundtrip_and_errors" {
+    let limbs: [u64; 4] = [0, 0, 0, 0]
+    let st0: u32 = wasm_tick_to_sqrt_price(0i32, mut limbs)
+    assert st0 == STATUS_OK
+    assert limbs[0] == 0
+    assert limbs[1] == 0x1_0000_0000u64
+    assert limbs[2] == 0
+    assert limbs[3] == 0
+
+    let tick_out: i32 = 999i32
+    let st1: u32 = wasm_sqrt_price_to_tick(limbs[0], limbs[1], limbs[2], limbs[3], mut tick_out)
+    assert st1 == STATUS_OK
+    assert tick_out == 0i32
+
+    // Negative tick roundtrip
+    let st_neg: u32 = wasm_tick_to_sqrt_price(-50_000i32, mut limbs)
+    assert st_neg == STATUS_OK
+    let st_neg_rt: u32 = wasm_sqrt_price_to_tick(limbs[0], limbs[1], limbs[2], limbs[3], mut tick_out)
+    assert st_neg_rt == STATUS_OK
+    assert tick_out == -50_000i32
+
+    // Out-of-bounds tick rejected
+    assert wasm_tick_to_sqrt_price(blood_amm.MAX_TICK + 1i32, mut limbs) == STATUS_INVALID_TICK
+    assert wasm_tick_to_sqrt_price(blood_amm.MIN_TICK - 1i32, mut limbs) == STATUS_INVALID_TICK
+    assert wasm_sqrt_price_to_tick(0, 0, 0, 0, mut tick_out) == STATUS_INVALID_SQRT_PRICE
+}
+
+test "wasm_clmm_and_stableswap_quotes" {
+    let out_buf: [u8; 1024] = [0u8; 1024]
+    let out_len: u32 = 0u32
+
+    let st_clmm: u32 = wasm_clmm_quote_swap(
+        0i32,
+        3_000u32,
+        -6_000i32,
+        6_000i32,
+        10_000_000_000u64,
+        1u32,
+        1_000_000u64,
+        mut out_buf,
+        mut out_len,
+    )
+    assert st_clmm == STATUS_OK
+    assert out_len > 50u32
+    assert bytes_contains(out_buf, out_len.to_u64(), "\"status\":0")
+    assert bytes_contains(out_buf, out_len.to_u64(), "\"tick_after\":-2")
+    assert bytes_contains(out_buf, out_len.to_u64(), "\"ticks_crossed\":0")
+    assert bytes_contains(out_buf, out_len.to_u64(), "\"conservation_ok\":true")
+
+    // Exact-size buffer succeeds (`total == out_buf.len()`)
+    let exact_len: u64 = out_len.to_u64()
+    let exact_buf: Vec<u8> = Vec.filled<u8>(exact_len, 0u8)
+    let exact_out_len: u32 = 0u32
+    let st_exact: u32 = wasm_clmm_quote_swap(
+        0i32,
+        3_000u32,
+        -6_000i32,
+        6_000i32,
+        10_000_000_000u64,
+        1u32,
+        1_000_000u64,
+        mut exact_buf,
+        mut exact_out_len,
+    )
+    assert st_exact == STATUS_OK
+    assert exact_out_len == out_len
+
+    // One-for-zero swap (zero_for_one == 0) moves tick strictly positive and crosses tick 60
+    let st_up: u32 = wasm_clmm_quote_swap(
+        0i32,
+        3_000u32,
+        -60i32,
+        60i32,
+        1_000_000_000u64,
+        0u32,
+        50_000_000u64,
+        mut out_buf,
+        mut out_len,
+    )
+    assert st_up == STATUS_OK
+    assert bytes_contains(out_buf, out_len.to_u64(), "\"ticks_crossed\":1")
+    assert bytes_contains(out_buf, out_len.to_u64(), "\"tick_after\":887271")
+
+    // Positive multi-digit tick without minus sign (`tick_after` > 0)
+    let st_pos_small: u32 = wasm_clmm_quote_swap(
+        0i32,
+        3_000u32,
+        -6_000i32,
+        6_000i32,
+        10_000_000_000u64,
+        0u32,
+        200_000_000u64,
+        mut out_buf,
+        mut out_len,
+    )
+    assert st_pos_small == STATUS_OK
+    assert !bytes_contains(out_buf, out_len.to_u64(), "\"tick_after\":-")
+    assert bytes_contains(out_buf, out_len.to_u64(), "\"tick_after\":394")
+
+    // Swap landing at exact tick 0 verifies `push_i32_dec(0)` has no leading minus sign
+    let st_zero_tick: u32 = wasm_clmm_quote_swap(
+        0i32,
+        3_000u32,
+        -6_000i32,
+        6_000i32,
+        10_000_000_000u64,
+        0u32,
+        100u64,
+        mut out_buf,
+        mut out_len,
+    )
+    assert st_zero_tick == STATUS_OK
+    assert bytes_contains(out_buf, out_len.to_u64(), "\"tick_after\":0,")
+
+    let bals: [u64; 3] = [1_000_000_000_000u64, 1_000_000_000_000u64, 1_000_000_000_000u64]
+    let st_ss: u32 = wasm_stableswap_quote(
+        bals,
+        100u64,
+        400u32,
+        0u64,
+        1u64,
+        10_000_000_000u64,
+        mut out_buf,
+        mut out_len,
+    )
+    assert st_ss == STATUS_OK
+    assert out_len > 50u32
+    assert bytes_contains(out_buf, out_len.to_u64(), "\"status\":0")
+    assert bytes_contains(out_buf, out_len.to_u64(), "\"conservation_ok\":true")
+}
+
+test "wasm_buffer_too_small_and_out_len_zeroed_on_error" {
+    let tiny_limbs: [u64; 2] = [0, 0]
+    assert wasm_tick_to_sqrt_price(0i32, mut tiny_limbs) == STATUS_BUFFER_TOO_SMALL
+
+    let tiny_buf: [u8; 16] = [0u8; 16]
+    let out_len: u32 = 999u32
+    // Invalid fee tier MUST zero out_len to 0
+    let st_err: u32 = wasm_clmm_quote_swap(
+        0i32,
+        123u32,
+        -6_000i32,
+        6_000i32,
+        10_000_000_000u64,
+        1u32,
+        1_000_000u64,
+        mut tiny_buf,
+        mut out_len,
+    )
+    assert st_err == STATUS_INVALID_INPUT
+    assert out_len == 0u32
+
+    // Valid call with tiny buffer returns STATUS_BUFFER_TOO_SMALL and reports required out_len
+    let st_small: u32 = wasm_clmm_quote_swap(
+        0i32,
+        3_000u32,
+        -6_000i32,
+        6_000i32,
+        10_000_000_000u64,
+        1u32,
+        1_000_000u64,
+        mut tiny_buf,
+        mut out_len,
+    )
+    assert st_small == STATUS_BUFFER_TOO_SMALL
+    assert out_len > 16u32
+
+    // Same for wasm_stableswap_quote
+    let bals: [u64; 3] = [1_000_000_000_000u64, 1_000_000_000_000u64, 1_000_000_000_000u64]
+    let out_len_ss: u32 = 777u32
+    let st_ss_err: u32 = wasm_stableswap_quote(
+        bals,
+        0u64,
+        400u32,
+        0u64,
+        1u64,
+        10_000_000_000u64,
+        mut tiny_buf,
+        mut out_len_ss,
+    )
+    assert st_ss_err == STATUS_INVALID_INPUT
+    assert out_len_ss == 0u32
+
+    let st_ss_small: u32 = wasm_stableswap_quote(
+        bals,
+        100u64,
+        400u32,
+        0u64,
+        1u64,
+        10_000_000_000u64,
+        mut tiny_buf,
+        mut out_len_ss,
+    )
+    assert st_ss_small == STATUS_BUFFER_TOO_SMALL
+    assert out_len_ss > 16u32
+}

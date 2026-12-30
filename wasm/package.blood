@@ -1,0 +1,28 @@
+Package {
+    name: "blood_amm_wasm"
+    version: "0.1.0"
+    caps: []
+    ffi: Ffi {
+        symbols: [
+            "wasm_tick_to_sqrt_price",
+            "wasm_sqrt_price_to_tick",
+            "wasm_clmm_quote_swap",
+            "wasm_stableswap_quote"
+        ]
+    }
+    deps: [
+        Dep {
+            name: "blood_amm"
+            source: .Path { path: ".." }
+            caps: []
+        }
+        Dep {
+            name: "blood_u256"
+            source: .Git {
+                url: "https://github.com/jackrdye/blood-u256"
+                tag: "v0.1.0"
+            }
+            caps: []
+        }
+    ]
+}

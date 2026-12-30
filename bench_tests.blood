@@ -1,0 +1,204 @@
+namespace blood_amm
+
+/// Benchmarks 100 exact Uniswap v3 `get_sqrt_ratio_at_tick` + `get_tick_at_sqrt_ratio` roundtrips.
+pub fn bench_tick_math_roundtrip_100(mut b: std.perf.Bencher) -> u64 {
+    let sink: u64 = 0
+    while b.step() {
+        let t: i32 = -500_000i32
+        for _ in 0..100 {
+            let sp: blood_u256.U256 = get_sqrt_ratio_at_tick(t) catch {
+                _ => {
+                    assert false
+                    return 0
+                }
+            }
+            let rt: i32 = get_tick_at_sqrt_ratio(sp) catch {
+                _ => {
+                    assert false
+                    return 0
+                }
+            }
+            sink = sink.wrapping_add(sp.w0 ^ rt.to_i64().to_u64())
+            t += 10_000i32
+        }
+    }
+    sink.black_box()
+}
+
+priv fn build_bench_clmm_pool_with_tokens(token_0: u64, token_1: u64) -> ClmmPool {
+    let pool: ClmmPool = ClmmPool.new_with_tokens(FeeTier.Bps30, 500u32, token_0, token_1) catch {
+        _ => {
+            assert false
+            return ClmmPool {
+                fee_tier: FeeTier.Bps30,
+                tick_spacing: 60i32,
+                max_liquidity_per_tick: MAX_U128,
+                token_0,
+                token_1,
+                protocol_fee_bps: 0u32,
+                sqrt_price_x96: blood_u256.ZERO,
+                tick: 0i32,
+                liquidity: blood_u256.ZERO,
+                fee_growth_global_0_x128: blood_u256.ZERO,
+                fee_growth_global_1_x128: blood_u256.ZERO,
+                protocol_fees_0: blood_u256.ZERO,
+                protocol_fees_1: blood_u256.ZERO,
+                reserve_0: blood_u256.ZERO,
+                reserve_1: blood_u256.ZERO,
+                initialized: false,
+                ticks: Map.new<i32, TickInfo>(),
+                initialized_ticks: Vec.new<i32>(),
+                positions: Map.new<PositionKey, Position>(),
+                position_keys: Vec.new<PositionKey>(),
+            }
+        }
+    }
+    pool.initialize(Q96) catch {
+        _ => assert false
+    }
+    let liq: blood_u256.U256 = blood_u256.U256.from_u64(5_000_000_000)
+    let bands: [(i32, i32); 7] = [
+        (-1_800i32, -1_200i32),
+        (-1_200i32, -600i32),
+        (-600i32, 0i32),
+        (-300i32, 300i32),
+        (0i32, 600i32),
+        (600i32, 1_200i32),
+        (1_200i32, 1_800i32),
+    ]
+    for i in 0..7 {
+        let (tl, tu) = bands[i]
+        let _m = pool.mint(i + 1, tl, tu, liq) catch {
+            _ => {
+                assert false
+                (blood_u256.ZERO, blood_u256.ZERO)
+            }
+        }
+    }
+    pool
+}
+
+priv fn build_bench_clmm_pool() -> ClmmPool {
+    build_bench_clmm_pool_with_tokens(0, 1)
+}
+
+/// Benchmarks a multi-tick CLMM swap crossing 5+ initialized ranges.
+pub fn bench_clmm_multi_tick_swap(mut b: std.perf.Bencher) -> u64 {
+    let base: ClmmPool = build_bench_clmm_pool()
+    let amt: blood_u256.U256 = blood_u256.U256.from_u64(1_000_000_000)
+    let limit: blood_u256.U256 = blood_u256.wrapping_add(MIN_SQRT_RATIO, blood_u256.ONE)
+    let sink: u64 = 0
+    while b.step() {
+        let res: SwapResult = base.quote_swap(true, amt, SwapMode.ExactIn, limit) catch {
+            _ => {
+                assert false
+                return 0
+            }
+        }
+        sink = sink.wrapping_add(res.amount_out.w0)
+    }
+    sink.black_box()
+}
+
+/// Benchmarks a 3-coin Curve StableSwap Newton-Raphson exchange (`A = 200`).
+pub fn bench_stableswap_3pool_exchange(mut b: std.perf.Bencher) -> u64 {
+    let pool: StableSwapPool = StableSwapPool.new(StableSwapConfig {
+        coin_count: 3,
+        amp: 200,
+        fee_pips: 400u32,
+        admin_fee_bps: 5_000u32,
+    }) catch {
+        _ => {
+            assert false
+            return 0
+        }
+    }
+    let bal: blood_u256.U256 = blood_u256.U256.from_dec("1000000000000000000000") ?? blood_u256.ONE
+    let _lp = pool.add_liquidity([bal, bal, bal], blood_u256.ZERO) catch {
+        _ => {
+            assert false
+            return 0
+        }
+    }
+    let dx: blood_u256.U256 = blood_u256.U256.from_dec("150000000000000000000") ?? blood_u256.ONE
+    let sink: u64 = 0
+    while b.step() {
+        let res: SwapResult = pool.quote_exchange(0, 2, dx) catch {
+            _ => {
+                assert false
+                return 0
+            }
+        }
+        sink = sink.wrapping_add(res.amount_out.w0)
+    }
+    sink.black_box()
+}
+
+/// Benchmarks a 3-hop mixed CLMM -> StableSwap 3-pool -> CLMM router quote.
+pub fn bench_router_3hop_swap(mut b: std.perf.Bencher) -> u64 {
+    let router: Router = Router.new()
+    let c0: ClmmPool = build_bench_clmm_pool_with_tokens(1, 2)
+    let id_c0: u64 = router.add_clmm_pool(move c0)
+
+    let ss: StableSwapPool = StableSwapPool.new_with_tokens(StableSwapConfig {
+        coin_count: 3,
+        amp: 200,
+        fee_pips: 400u32,
+        admin_fee_bps: 5_000u32,
+    }, [2, 3, 4]) catch {
+        _ => {
+            assert false
+            return 0
+        }
+    }
+    let ss_bal: blood_u256.U256 = blood_u256.U256.from_u64(50_000_000_000)
+    let _lp = ss.add_liquidity([ss_bal, ss_bal, ss_bal], blood_u256.ZERO) catch {
+        _ => {
+            assert false
+            return 0
+        }
+    }
+    let id_ss: u64 = router.add_stable_pool(move ss)
+
+    let c1: ClmmPool = build_bench_clmm_pool_with_tokens(5, 4)
+    let id_c1: u64 = router.add_clmm_pool(move c1)
+
+    let hops: [RouteHop; 3] = [
+        RouteHop {
+            kind: HopKind.Clmm,
+            pool_id: id_c0,
+            zero_for_one: true,
+            sqrt_price_limit_x96: blood_u256.ZERO,
+            coin_in: 0,
+            coin_out: 0,
+        },
+        RouteHop {
+            kind: HopKind.StableSwap,
+            pool_id: id_ss,
+            zero_for_one: false,
+            sqrt_price_limit_x96: blood_u256.ZERO,
+            coin_in: 0,
+            coin_out: 2,
+        },
+        RouteHop {
+            kind: HopKind.Clmm,
+            pool_id: id_c1,
+            zero_for_one: false,
+            sqrt_price_limit_x96: blood_u256.ZERO,
+            coin_in: 0,
+            coin_out: 0,
+        },
+    ]
+    let amt_in: blood_u256.U256 = blood_u256.U256.from_u64(250_000_000)
+    let sink: u64 = 0
+    while b.step() {
+        let q: QuoteResult = router.quote_route(hops, amt_in) catch {
+            _ => {
+                assert false
+                return 0
+            }
+        }
+        sink = sink.wrapping_add(q.amount_out.w0)
+    }
+    sink.black_box()
+}

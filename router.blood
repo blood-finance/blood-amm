@@ -1,0 +1,169 @@
+namespace blood_amm
+
+// Deterministic multi-hop AMM router supporting arbitrary mixed sequences of
+// Concentrated Liquidity (`ClmmPool`) and Curve StableSwap (`StableSwapPool`) hops,
+// with side-effect-free `quote_route` and atomic slippage-checked `execute_route`.
+
+/// Multi-hop deterministic swap router holding heterogeneous CLMM and StableSwap pools.
+pub struct Router {
+    pub clmm_pools: Vec<ClmmPool>
+    pub stable_pools: Vec<StableSwapPool>
+}
+
+/// Creates an empty multi-hop `Router`.
+pub fn Router.new() -> Router {
+    Router {
+        clmm_pools: Vec.new<ClmmPool>(),
+        stable_pools: Vec.new<StableSwapPool>(),
+    }
+}
+
+/// Registers a `ClmmPool` and returns its deterministic `pool_id`.
+pub fn Router.add_clmm_pool(mut router: Router, move pool: ClmmPool) -> u64 {
+    let id: u64 = router.clmm_pools.len()
+    router.clmm_pools.push(move pool)
+    id
+}
+
+/// Registers a `StableSwapPool` and returns its deterministic `pool_id`.
+pub fn Router.add_stable_pool(mut router: Router, move pool: StableSwapPool) -> u64 {
+    let id: u64 = router.stable_pools.len()
+    router.stable_pools.push(move pool)
+    id
+}
+
+/// Returns the default full-range CLMM sqrt-price limit when `limit == 0`.
+@inline
+priv fn resolve_clmm_limit(zero_for_one: bool, limit: blood_u256.U256) -> blood_u256.U256 {
+    if !limit.is_zero() {
+        return limit
+    }
+    if zero_for_one {
+        return blood_u256.wrapping_add(MIN_SQRT_RATIO, blood_u256.ONE)
+    }
+    blood_u256.wrapping_sub(MAX_SQRT_RATIO, blood_u256.ONE)
+}
+
+/// Internal route execution mutating `router` in place (callers stage on a clone for atomicity).
+priv fn execute_hops_mut(
+    mut router: Router,
+    hops: [RouteHop],
+    amount_in: blood_u256.U256,
+    min_amount_out: blood_u256.U256,
+) -> QuoteResult fails { Error } {
+    if hops.len() == 0 {
+        fail Error.EmptyRoute
+    }
+    if amount_in.is_zero() {
+        fail Error.ZeroAmount
+    }
+
+    let cur_amount: blood_u256.U256 = amount_in
+    let hop_fees: Vec<blood_u256.U256> = Vec.with_capacity<blood_u256.U256>(hops.len())
+    let hop_outputs: Vec<blood_u256.U256> = Vec.with_capacity<blood_u256.U256>(hops.len())
+    let prev_out_token: u64 = 0
+    let has_prev: bool = false
+
+    for i in 0..hops.len() {
+        let hop: RouteHop = hops[i]
+        let hop_in_token: u64 = 0
+        let hop_out_token: u64 = 0
+
+        match hop.kind {
+            .Clmm => {
+                if hop.pool_id >= router.clmm_pools.len() {
+                    fail Error.PoolNotFound
+                }
+                if hop.zero_for_one {
+                    hop_in_token = router.clmm_pools[hop.pool_id].token_0
+                    hop_out_token = router.clmm_pools[hop.pool_id].token_1
+                } else {
+                    hop_in_token = router.clmm_pools[hop.pool_id].token_1
+                    hop_out_token = router.clmm_pools[hop.pool_id].token_0
+                }
+            }
+            .StableSwap => {
+                if hop.pool_id >= router.stable_pools.len() {
+                    fail Error.PoolNotFound
+                }
+                let n: u64 = router.stable_pools[hop.pool_id].config.coin_count
+                if hop.coin_in >= n || hop.coin_out >= n {
+                    fail Error.InvalidCoinIndex
+                }
+                if hop.coin_in == hop.coin_out {
+                    fail Error.SameCoin
+                }
+                hop_in_token = router.stable_pools[hop.pool_id].tokens[hop.coin_in]
+                hop_out_token = router.stable_pools[hop.pool_id].tokens[hop.coin_out]
+            }
+        }
+
+        if has_prev && prev_out_token != hop_in_token {
+            fail Error.InvalidRouteHop
+        }
+
+        let step_res: SwapResult = match hop.kind {
+            .Clmm => {
+                let limit: blood_u256.U256 = resolve_clmm_limit(
+                    hop.zero_for_one,
+                    hop.sqrt_price_limit_x96,
+                )
+                router.clmm_pools[hop.pool_id].swap(hop.zero_for_one, cur_amount, SwapMode.ExactIn, limit)?
+            }
+            .StableSwap => {
+                router.stable_pools[hop.pool_id].exchange(
+                    hop.coin_in,
+                    hop.coin_out,
+                    cur_amount,
+                    blood_u256.ZERO,
+                )?
+            }
+        }
+
+        // Reject partial fills so intermediate tokens are never silently dropped across hops.
+        if step_res.amount_in != cur_amount || step_res.amount_out.is_zero() {
+            fail Error.InsufficientLiquidity
+        }
+        cur_amount = step_res.amount_out
+        hop_fees.push(step_res.fee_paid)
+        hop_outputs.push(cur_amount)
+        prev_out_token = hop_out_token
+        has_prev = true
+    }
+
+    if blood_u256.lt(cur_amount, min_amount_out) {
+        fail Error.SlippageExceeded
+    }
+
+    QuoteResult {
+        amount_in,
+        amount_out: cur_amount,
+        hop_fees: move hop_fees,
+        hop_outputs: move hop_outputs,
+    }
+}
+
+/// Side-effect-free multi-hop quote executed on a deep clone of `router`.
+pub fn Router.quote_route(
+    router: Router,
+    hops: [RouteHop],
+    amount_in: blood_u256.U256,
+) -> QuoteResult fails { Error } {
+    let sim: Router = router.clone()
+    execute_hops_mut(mut sim, hops, amount_in, blood_u256.ZERO)?
+}
+
+/// Atomically executes a multi-hop route against `router`.
+/// If any hop fails or `final_amount_out < min_amount_out`, `router` state is completely unchanged!
+pub fn Router.execute_route(
+    mut router: Router,
+    hops: [RouteHop],
+    amount_in: blood_u256.U256,
+    min_amount_out: blood_u256.U256,
+) -> QuoteResult fails { Error } {
+    let staged: Router = router.clone()
+    let res: QuoteResult = execute_hops_mut(mut staged, hops, amount_in, min_amount_out)?
+    router.clmm_pools = move staged.clmm_pools
+    router.stable_pools = move staged.stable_pools
+    res
+}

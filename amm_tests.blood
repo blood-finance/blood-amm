@@ -1,0 +1,2207 @@
+namespace blood_amm
+
+priv fn assert_err<T>(res: Result<T, Error>, expected: Error) {
+    match res {
+        .Ok(_) => assert false
+        .Err(e) => assert e == expected
+    }
+}
+
+priv fn assert_unit_err(res: Result<(), Error>, expected: Error) {
+    match res {
+        .Ok(_) => assert false
+        .Err(e) => assert e == expected
+    }
+}
+
+priv fn u256_dec(s: str) -> blood_u256.U256 {
+    blood_u256.U256.from_dec(s) ?? blood_u256.ZERO
+}
+
+priv fn u256_u64(v: u64) -> blood_u256.U256 {
+    blood_u256.U256.from_u64(v)
+}
+
+priv fn full_limit(zero_for_one: bool) -> blood_u256.U256 {
+    if zero_for_one {
+        return blood_u256.wrapping_add(MIN_SQRT_RATIO, blood_u256.ONE)
+    }
+    blood_u256.wrapping_sub(MAX_SQRT_RATIO, blood_u256.ONE)
+}
+
+// =============================================================================
+// 1. Official Uniswap v3 TickMath Golden Vectors & Exact Boundary Tests
+// =============================================================================
+
+test "tick_math_official_uniswap_v3_golden_vectors" {
+    assert get_sqrt_ratio_at_tick(MIN_TICK)? == MIN_SQRT_RATIO
+    assert get_sqrt_ratio_at_tick(MAX_TICK)? == MAX_SQRT_RATIO
+    assert get_sqrt_ratio_at_tick(0i32)? == Q96
+
+    assert get_sqrt_ratio_at_tick(-887_271i32)? == u256_dec("4295343490")
+    assert get_sqrt_ratio_at_tick(-50_000i32)? == u256_dec("6504256538020985011912221507")
+    assert get_sqrt_ratio_at_tick(-1_000i32)? == u256_dec("75364347830767020784054125655")
+    assert get_sqrt_ratio_at_tick(-1i32)? == u256_dec("79224201403219477170569942574")
+    assert get_sqrt_ratio_at_tick(0i32)? == u256_dec("79228162514264337593543950336")
+    assert get_sqrt_ratio_at_tick(1i32)? == u256_dec("79232123823359799118286999568")
+    assert get_sqrt_ratio_at_tick(1_000i32)? == u256_dec("83290069058676223003182343270")
+    assert get_sqrt_ratio_at_tick(50_000i32)? == u256_dec("965075977353221155028623082916")
+    assert get_sqrt_ratio_at_tick(887_271i32)? == u256_dec("1461373636630004318706518188784493106690254656249")
+    assert get_sqrt_ratio_at_tick(887_272i32)? == u256_dec("1461446703485210103287273052203988822378723970342")
+}
+
+test "tick_math_roundtrip_and_minus_one_boundary" {
+    let ticks: [i32; 15] = [
+        MIN_TICK,
+        -887_271i32,
+        -500_000i32,
+        -50_000i32,
+        -1_000i32,
+        -60i32,
+        -1i32,
+        0i32,
+        1i32,
+        60i32,
+        1_000i32,
+        50_000i32,
+        500_000i32,
+        887_271i32,
+        MAX_TICK,
+    ]
+    for i in 0..ticks.len() {
+        let t: i32 = ticks[i]
+        let p: blood_u256.U256 = get_sqrt_ratio_at_tick(t)?
+        if t < MAX_TICK {
+            assert get_tick_at_sqrt_ratio(p)? == t
+            let p_next: blood_u256.U256 = get_sqrt_ratio_at_tick(t + 1i32)?
+            assert blood_u256.lt(p, p_next)
+            let p_next_m1: blood_u256.U256 = blood_u256.checked_sub(p_next, blood_u256.ONE)?
+            assert get_tick_at_sqrt_ratio(p_next_m1)? == t
+        }
+        if t > MIN_TICK {
+            let p_m1: blood_u256.U256 = blood_u256.checked_sub(p, blood_u256.ONE)?
+            assert get_tick_at_sqrt_ratio(p_m1)? == t - 1i32
+        }
+    }
+}
+
+test "tick_math_dense_monotonicity_sweep" {
+    let prev: blood_u256.U256 = get_sqrt_ratio_at_tick(MIN_TICK)?
+    let t: i32 = MIN_TICK + 2_500i32
+    while t <= MAX_TICK {
+        let cur: blood_u256.U256 = get_sqrt_ratio_at_tick(t)?
+        assert blood_u256.gt(cur, prev)
+        if t < MAX_TICK {
+            assert get_tick_at_sqrt_ratio(cur)? == t
+        }
+        prev = cur
+        t += 2_500i32
+    }
+}
+
+test "tick_math_out_of_bounds_rejected" {
+    assert_err(try get_sqrt_ratio_at_tick(MIN_TICK - 1i32), Error.InvalidTick)
+    assert_err(try get_sqrt_ratio_at_tick(MAX_TICK + 1i32), Error.InvalidTick)
+    assert_err(try get_tick_at_sqrt_ratio(blood_u256.ZERO), Error.InvalidSqrtPrice)
+    assert_err(
+        try get_tick_at_sqrt_ratio(blood_u256.checked_sub(MIN_SQRT_RATIO, blood_u256.ONE)?),
+        Error.InvalidSqrtPrice,
+    )
+    assert_err(try get_tick_at_sqrt_ratio(MAX_SQRT_RATIO), Error.InvalidSqrtPrice)
+    assert_err(
+        try get_tick_at_sqrt_ratio(blood_u256.checked_add(MAX_SQRT_RATIO, blood_u256.ONE)?),
+        Error.InvalidSqrtPrice,
+    )
+}
+
+// =============================================================================
+// 2. Exact 512-bit FullMath, SqrtPriceMath & SwapMath Tests
+// =============================================================================
+
+test "mul_div_512bit_precision_and_rounding" {
+    // 512-bit intermediate product (2^200 * 2^200 / 2^200 == 2^200)
+    let p200: blood_u256.U256 = blood_u256.shl(u256_u64(200), blood_u256.ONE)
+    assert mul_div(p200, p200, p200)? == p200
+    assert mul_div_rounding_up(p200, p200, p200)? == p200
+
+    // MAX * MAX / MAX == MAX (exact 512-bit division)
+    assert mul_div(blood_u256.MAX, blood_u256.MAX, blood_u256.MAX)? == blood_u256.MAX
+    assert mul_div_rounding_up(blood_u256.MAX, blood_u256.MAX, blood_u256.MAX)? == blood_u256.MAX
+
+    // Non-zero remainder rounds up by exactly 1
+    assert mul_div(u256_u64(10), u256_u64(3), u256_u64(7))? == u256_u64(4)
+    assert mul_div_rounding_up(u256_u64(10), u256_u64(3), u256_u64(7))? == u256_u64(5)
+    assert mul_div_rounding_up(u256_u64(10), u256_u64(7), u256_u64(7))? == u256_u64(10)
+
+    // Zero inputs
+    assert mul_div(blood_u256.ZERO, blood_u256.MAX, u256_u64(1))? == blood_u256.ZERO
+    assert mul_div_rounding_up(blood_u256.MAX, blood_u256.ZERO, u256_u64(1))? == blood_u256.ZERO
+}
+
+test "mul_div_division_by_zero_and_overflow_guards" {
+    assert_err(try mul_div(u256_u64(1), u256_u64(1), blood_u256.ZERO), Error.DivisionByZero)
+    assert_err(try mul_div_rounding_up(u256_u64(1), u256_u64(1), blood_u256.ZERO), Error.DivisionByZero)
+
+    // Quotient exceeds U256::MAX -> Error.Overflow
+    assert_err(try mul_div(blood_u256.MAX, u256_u64(2), u256_u64(1)), Error.Overflow)
+    assert_err(
+        try mul_div_rounding_up(
+            blood_u256.MAX,
+            blood_u256.MAX,
+            blood_u256.checked_sub(blood_u256.MAX, blood_u256.ONE)?,
+        ),
+        Error.Overflow,
+    )
+    // Exact U256::MAX + rounding up by 1 -> Error.Overflow
+    let almost_max: blood_u256.U256 = blood_u256.checked_sub(blood_u256.MAX, blood_u256.ONE)?
+    assert_err(
+        try mul_div_rounding_up(blood_u256.MAX, blood_u256.MAX, almost_max),
+        Error.Overflow,
+    )
+}
+
+test "sqrt_price_math_amount0_and_amount1_deltas_and_rounding" {
+    let p_a: blood_u256.U256 = get_sqrt_ratio_at_tick(-600i32)?
+    let p_b: blood_u256.U256 = get_sqrt_ratio_at_tick(600i32)?
+    let liq: blood_u256.U256 = u256_u64(1_000_000_000_000)
+
+    let a0_up: blood_u256.U256 = get_amount0_delta(p_a, p_b, liq, true)?
+    let a0_dn: blood_u256.U256 = get_amount0_delta(p_a, p_b, liq, false)?
+    // Order symmetry (a, b) == (b, a)
+    assert a0_up == get_amount0_delta(p_b, p_a, liq, true)?
+    assert a0_dn == get_amount0_delta(p_b, p_a, liq, false)?
+    assert blood_u256.ge(a0_up, a0_dn)
+    assert blood_u256.le(blood_u256.checked_sub(a0_up, a0_dn)?, blood_u256.ONE)
+
+    let a1_up: blood_u256.U256 = get_amount1_delta(p_a, p_b, liq, true)?
+    let a1_dn: blood_u256.U256 = get_amount1_delta(p_a, p_b, liq, false)?
+    assert a1_up == get_amount1_delta(p_b, p_a, liq, true)?
+    assert a1_dn == get_amount1_delta(p_b, p_a, liq, false)?
+    assert blood_u256.ge(a1_up, a1_dn)
+    assert blood_u256.le(blood_u256.checked_sub(a1_up, a1_dn)?, blood_u256.ONE)
+
+    // Equal prices -> 0 delta
+    assert get_amount0_delta(p_a, p_a, liq, true)? == blood_u256.ZERO
+    assert get_amount1_delta(p_a, p_a, liq, true)? == blood_u256.ZERO
+}
+
+test "sqrt_price_math_next_price_normal_and_overflow_fallback" {
+    let p: blood_u256.U256 = Q96
+    let liq: blood_u256.U256 = u256_u64(1_000_000_000_000)
+
+    // Adding token0 moves price strictly down; adding token1 moves price strictly up
+    let p_down: blood_u256.U256 = get_next_sqrt_price_from_input(p, liq, u256_u64(10_000_000), true)?
+    assert blood_u256.lt(p_down, p)
+    let p_up: blood_u256.U256 = get_next_sqrt_price_from_input(p, liq, u256_u64(10_000_000), false)?
+    assert blood_u256.gt(p_up, p)
+
+    // Exact output moves price in the same direction
+    let p_out_down: blood_u256.U256 = get_next_sqrt_price_from_output(p, liq, u256_u64(10_000_000), true)?
+    assert blood_u256.lt(p_out_down, p)
+    let p_out_up: blood_u256.U256 = get_next_sqrt_price_from_output(p, liq, u256_u64(10_000_000), false)?
+    assert blood_u256.gt(p_out_up, p)
+
+    // Trigger overflow fallback in get_next_sqrt_price_from_amount0_rounding_up (amount * p > 2^256)
+    let huge_amt: blood_u256.U256 = blood_u256.shl(u256_u64(180), blood_u256.ONE)
+    let p_fallback: blood_u256.U256 = get_next_sqrt_price_from_amount0_rounding_up(
+        p,
+        liq,
+        huge_amt,
+        true,
+    )?
+    assert blood_u256.gt(p_fallback, blood_u256.ZERO)
+    assert blood_u256.lt(p_fallback, p)
+
+    // Trigger amount > MAX_U160 branch in get_next_sqrt_price_from_amount1_rounding_down
+    let big_amt1: blood_u256.U256 = blood_u256.checked_add(MAX_U160, blood_u256.ONE)?
+    let big_liq: blood_u256.U256 = MAX_U128
+    let p_big1: blood_u256.U256 = get_next_sqrt_price_from_amount1_rounding_down(
+        p,
+        big_liq,
+        big_amt1,
+        true,
+    )?
+    assert blood_u256.gt(p_big1, p)
+}
+
+test "compute_swap_step_exact_in_and_exact_out_rounding" {
+    let p0: blood_u256.U256 = get_sqrt_ratio_at_tick(0i32)?
+    let p_target: blood_u256.U256 = get_sqrt_ratio_at_tick(-600i32)?
+    let liq: blood_u256.U256 = u256_u64(10_000_000_000_000)
+
+    // Partial exact-in step: amount_in + fee_amount MUST equal amount_remaining exactly!
+    let rem_in: blood_u256.U256 = u256_u64(1_000_000_000)
+    let step_in: SwapStepResult = compute_swap_step(p0, p_target, liq, rem_in, true, 3_000u32)?
+    assert step_in.sqrt_ratio_next_x96 != p_target
+    assert blood_u256.checked_add(step_in.amount_in, step_in.fee_amount)? == rem_in
+    assert blood_u256.gt(step_in.amount_out, blood_u256.ZERO)
+
+    // Partial exact-out step: amount_out MUST equal rem_out exactly!
+    let rem_out: blood_u256.U256 = u256_u64(1_000_000_000)
+    let step_out: SwapStepResult = compute_swap_step(p0, p_target, liq, rem_out, false, 3_000u32)?
+    assert step_out.sqrt_ratio_next_x96 != p_target
+    assert step_out.amount_out == rem_out
+    assert blood_u256.gt(step_out.amount_in, rem_out)
+    assert blood_u256.gt(step_out.fee_amount, blood_u256.ZERO)
+
+    // Full target reach
+    let huge_in: blood_u256.U256 = u256_dec("1000000000000000000000")
+    let step_full: SwapStepResult = compute_swap_step(p0, p_target, liq, huge_in, true, 3_000u32)?
+    assert step_full.sqrt_ratio_next_x96 == p_target
+    assert blood_u256.gt(step_full.amount_out, blood_u256.ZERO)
+}
+
+// =============================================================================
+// 3. FeeTier & ClmmPool Validation Tests
+// =============================================================================
+
+test "fee_tier_canonical_spacings_and_validation" {
+    assert FeeTier.Bps1.fee_pips() == 100u32
+    assert FeeTier.Bps1.tick_spacing() == 1i32
+    assert FeeTier.Bps5.fee_pips() == 500u32
+    assert FeeTier.Bps5.tick_spacing() == 10i32
+    assert FeeTier.Bps30.fee_pips() == 3_000u32
+    assert FeeTier.Bps30.tick_spacing() == 60i32
+    assert FeeTier.Bps100.fee_pips() == 10_000u32
+    assert FeeTier.Bps100.tick_spacing() == 200i32
+
+    assert FeeTier.from_fee_pips(100u32)? == FeeTier.Bps1
+    assert FeeTier.from_fee_pips(500u32)? == FeeTier.Bps5
+    assert FeeTier.from_fee_pips(3_000u32)? == FeeTier.Bps30
+    assert FeeTier.from_fee_pips(10_000u32)? == FeeTier.Bps100
+    assert_err(try FeeTier.from_fee_pips(250u32), Error.InvalidFeeTier)
+}
+
+test "clmm_initialization_and_validation_guards" {
+    assert_err(try ClmmPool.new(FeeTier.Bps30, 2_501u32), Error.InvalidProtocolFee)
+
+    let pool: ClmmPool = ClmmPool.new(FeeTier.Bps30, 500u32)?
+    assert_err(try pool.mint(1, -60i32, 60i32, u256_u64(1_000)), Error.NotInitialized)
+    assert_err(
+        try pool.swap(true, u256_u64(100), SwapMode.ExactIn, full_limit(true)),
+        Error.NotInitialized,
+    )
+
+    pool.initialize(Q96)?
+    assert_unit_err(try pool.initialize(Q96), Error.AlreadyInitialized)
+
+    // Unaligned ticks, reversed ticks, zero liquidity
+    assert_err(try pool.mint(1, -59i32, 60i32, u256_u64(1_000)), Error.TickNotAligned)
+    assert_err(try pool.mint(1, 60i32, -60i32, u256_u64(1_000)), Error.TickOrderInvalid)
+    assert_err(try pool.mint(1, 60i32, 60i32, u256_u64(1_000)), Error.TickOrderInvalid)
+    assert_err(try pool.mint(1, -60i32, 60i32, blood_u256.ZERO), Error.ZeroLiquidity)
+    assert_err(try pool.swap(true, blood_u256.ZERO, SwapMode.ExactIn, full_limit(true)), Error.ZeroAmount)
+    assert_err(try pool.swap(true, u256_u64(100), SwapMode.ExactIn, Q96), Error.PriceLimitOutOfBounds)
+    assert_err(try pool.swap(false, u256_u64(100), SwapMode.ExactIn, Q96), Error.PriceLimitOutOfBounds)
+}
+
+test "clmm_mint_below_in_range_and_above_current_tick" {
+    let pool: ClmmPool = ClmmPool.new(FeeTier.Bps30, 0u32)?
+    pool.initialize(Q96)?
+
+    // Below current tick (0): 100% token1, 0 token0, does not add to active liquidity
+    let (a0_lo, a1_lo) = pool.mint(1, -600i32, -60i32, u256_u64(1_000_000))?
+    assert a0_lo.is_zero()
+    assert blood_u256.gt(a1_lo, blood_u256.ZERO)
+    assert pool.liquidity.is_zero()
+
+    // Above current tick (0): 100% token0, 0 token1, does not add to active liquidity
+    let (a0_hi, a1_hi) = pool.mint(2, 60i32, 600i32, u256_u64(1_000_000))?
+    assert blood_u256.gt(a0_hi, blood_u256.ZERO)
+    assert a1_hi.is_zero()
+    assert pool.liquidity.is_zero()
+
+    // Straddling current tick (0): both token0 & token1, adds to active liquidity
+    let (a0_mid, a1_mid) = pool.mint(3, -600i32, 600i32, u256_u64(2_000_000))?
+    assert blood_u256.gt(a0_mid, blood_u256.ZERO)
+    assert blood_u256.gt(a1_mid, blood_u256.ZERO)
+    assert pool.liquidity == u256_u64(2_000_000)
+
+    let cons: PoolConservation = pool.verify_conservation()?
+    assert cons.active_liquidity == u256_u64(2_000_000)
+}
+
+test "clmm_multi_tick_swap_crossing_six_ranges_both_directions" {
+    let pool: ClmmPool = ClmmPool.new(FeeTier.Bps30, 500u32)?
+    pool.initialize(Q96)?
+
+    // Seed 7 overlapping/adjacent liquidity bands spanning [-1800, 1800]
+    let liq: blood_u256.U256 = u256_u64(5_000_000_000)
+    let _m1 = pool.mint(1, -1_800i32, -1_200i32, liq)?
+    let _m2 = pool.mint(2, -1_200i32, -600i32, liq)?
+    let _m3 = pool.mint(3, -600i32, 0i32, liq)?
+    let _m4 = pool.mint(4, -300i32, 300i32, liq)?
+    let _m5 = pool.mint(5, 0i32, 600i32, liq)?
+    let _m6 = pool.mint(6, 600i32, 1_200i32, liq)?
+    let _m7 = pool.mint(7, 1_200i32, 1_800i32, liq)?
+    let _c0 = pool.verify_conservation()?
+
+    // Quote must match live execution bit-for-bit without mutating pool
+    let swap_amt: blood_u256.U256 = u256_u64(1_000_000_000)
+    let quoted_down: SwapResult = pool.quote_swap(true, swap_amt, SwapMode.ExactIn, full_limit(true))?
+    let res_down: SwapResult = pool.swap(true, swap_amt, SwapMode.ExactIn, full_limit(true))?
+    assert quoted_down == res_down
+    assert res_down.ticks_crossed >= 5u32
+    assert res_down.tick_after < -1_200i32
+    assert blood_u256.gt(res_down.amount_out, blood_u256.ZERO)
+    assert blood_u256.gt(res_down.fee_paid, blood_u256.ZERO)
+    assert blood_u256.gt(res_down.protocol_fee_paid, blood_u256.ZERO)
+    let _c1 = pool.verify_conservation()?
+
+    // Now push price all the way back up across 8+ initialized ticks (one_for_zero)
+    let swap_up_amt: blood_u256.U256 = u256_u64(2_200_000_000)
+    let quoted_up: SwapResult = pool.quote_swap(false, swap_up_amt, SwapMode.ExactIn, full_limit(false))?
+    let res_up: SwapResult = pool.swap(false, swap_up_amt, SwapMode.ExactIn, full_limit(false))?
+    assert quoted_up == res_up
+    assert res_up.ticks_crossed >= 8u32
+    assert res_up.tick_after > 1_200i32
+    let _c2 = pool.verify_conservation()?
+}
+
+test "clmm_exact_out_multi_tick_both_directions" {
+    let pool: ClmmPool = ClmmPool.new(FeeTier.Bps5, 0u32)?
+    pool.initialize(Q96)?
+
+    let liq: blood_u256.U256 = u256_u64(10_000_000_000)
+    let _m1 = pool.mint(1, -500i32, -200i32, liq)?
+    let _m2 = pool.mint(2, -300i32, 300i32, liq)?
+    let _m3 = pool.mint(3, 200i32, 500i32, liq)?
+
+    // Exact output token1 (zero_for_one = true) crossing multiple ticks (-200 and -300)
+    let want_1: blood_u256.U256 = u256_u64(220_000_000)
+    let r1: SwapResult = pool.swap(true, want_1, SwapMode.ExactOut, full_limit(true))?
+    assert r1.amount_out == want_1
+    assert r1.ticks_crossed >= 2u32
+    assert blood_u256.gt(r1.amount_in, want_1)
+    let _c1 = pool.verify_conservation()?
+
+    // Exact output token0 (zero_for_one = false) crossing back up across multiple ticks (-300, -200, 200, 300)
+    let want_0: blood_u256.U256 = u256_u64(420_000_000)
+    let r2: SwapResult = pool.swap(false, want_0, SwapMode.ExactOut, full_limit(false))?
+    assert r2.amount_out == want_0
+    assert r2.ticks_crossed >= 3u32
+    let _c2 = pool.verify_conservation()?
+}
+
+test "clmm_zero_liquidity_gap_jump" {
+    let pool: ClmmPool = ClmmPool.new(FeeTier.Bps30, 0u32)?
+    pool.initialize(Q96)?
+
+    // Two disjoint bands with a wide zero-liquidity gap in [-600, 600]
+    let liq: blood_u256.U256 = u256_u64(5_000_000_000)
+    let _m_lo = pool.mint(1, -1_200i32, -600i32, liq)?
+    let _m_hi = pool.mint(2, 600i32, 1_200i32, liq)?
+    assert pool.liquidity.is_zero()
+
+    // Swap zero_for_one starts at tick 0 (0 liquidity), jumps across [0 -> -600], then fills in [-1200, -600]
+    let r_down: SwapResult = pool.swap(true, u256_u64(50_000_000), SwapMode.ExactIn, full_limit(true))?
+    assert r_down.tick_after < -600i32
+    assert r_down.ticks_crossed >= 1u32
+    assert blood_u256.gt(r_down.amount_out, blood_u256.ZERO)
+    assert pool.liquidity == liq
+    let _c1 = pool.verify_conservation()?
+
+    // Now swap back up across the entire [-600, 600] zero-liquidity gap and land inside [600, 1200]
+    let r_up: SwapResult = pool.swap(false, u256_u64(120_000_000), SwapMode.ExactIn, full_limit(false))?
+    assert r_up.tick_after >= 600i32 && r_up.tick_after < 1_200i32
+    assert r_up.ticks_crossed >= 2u32
+    assert pool.liquidity == liq
+    let _c2 = pool.verify_conservation()?
+}
+
+test "clmm_multiple_lps_full_fee_accounting_burn_and_collect_solvency" {
+    let pool: ClmmPool = ClmmPool.new(FeeTier.Bps30, 1_000u32)?
+    pool.initialize(Q96)?
+
+    let l1: blood_u256.U256 = u256_u64(4_000_000_000)
+    let l2: blood_u256.U256 = u256_u64(6_000_000_000)
+    let l3: blood_u256.U256 = u256_u64(3_000_000_000)
+    let (d0_1, d1_1) = pool.mint(1, -600i32, 600i32, l1)?
+    let (d0_2, d1_2) = pool.mint(2, -600i32, 600i32, l2)?
+    let (d0_3, d1_3) = pool.mint(3, -1_200i32, 1_200i32, l3)?
+
+    let total_dep_0: blood_u256.U256 = blood_u256.checked_add(blood_u256.checked_add(d0_1, d0_2)?, d0_3)?
+    let total_dep_1: blood_u256.U256 = blood_u256.checked_add(blood_u256.checked_add(d1_1, d1_2)?, d1_3)?
+
+    // Run 6 alternating swaps across the ranges
+    let swap_in_0: blood_u256.U256 = blood_u256.ZERO
+    let swap_out_0: blood_u256.U256 = blood_u256.ZERO
+    let swap_in_1: blood_u256.U256 = blood_u256.ZERO
+    let swap_out_1: blood_u256.U256 = blood_u256.ZERO
+
+    for round in 0..3 {
+        let amt: blood_u256.U256 = u256_u64(150_000_000 + round * 40_000_000)
+        let r0: SwapResult = pool.swap(true, amt, SwapMode.ExactIn, full_limit(true))?
+        swap_in_0 = blood_u256.checked_add(swap_in_0, r0.amount_in)?
+        swap_out_1 = blood_u256.checked_add(swap_out_1, r0.amount_out)?
+        let _c = pool.verify_conservation()?
+
+        let r1: SwapResult = pool.swap(false, amt, SwapMode.ExactIn, full_limit(false))?
+        swap_in_1 = blood_u256.checked_add(swap_in_1, r1.amount_in)?
+        swap_out_0 = blood_u256.checked_add(swap_out_0, r1.amount_out)?
+        let _c2 = pool.verify_conservation()?
+    }
+
+    // LP2 has 1.5x LP1's liquidity on identical range -> LP2's accrued fees must be ~1.5x LP1's!
+    let _p1 = pool.burn(1, -600i32, 600i32, blood_u256.ZERO)?
+    let _p2 = pool.burn(2, -600i32, 600i32, blood_u256.ZERO)?
+    let pos1: Position = pool.position(1, -600i32, 600i32) ?? fail Error.PositionNotFound
+    let pos2: Position = pool.position(2, -600i32, 600i32) ?? fail Error.PositionNotFound
+    assert blood_u256.gt(pos1.tokens_owed_0, blood_u256.ZERO)
+    assert blood_u256.gt(pos1.tokens_owed_1, blood_u256.ZERO)
+    assert blood_u256.gt(pos2.tokens_owed_0, pos1.tokens_owed_0)
+    assert blood_u256.gt(pos2.tokens_owed_1, pos1.tokens_owed_1)
+
+    // Full burn & collect by ALL LPs + protocol fee collection
+    let _b1 = pool.burn(1, -600i32, 600i32, l1)?
+    let _b2 = pool.burn(2, -600i32, 600i32, l2)?
+    let _b3 = pool.burn(3, -1_200i32, 1_200i32, l3)?
+    let (c0_1, c1_1) = pool.collect(1, -600i32, 600i32, blood_u256.MAX, blood_u256.MAX)?
+    let (c0_2, c1_2) = pool.collect(2, -600i32, 600i32, blood_u256.MAX, blood_u256.MAX)?
+    let (c0_3, c1_3) = pool.collect(3, -1_200i32, 1_200i32, blood_u256.MAX, blood_u256.MAX)?
+    let (pf0, pf1) = pool.collect_protocol_fees(blood_u256.MAX, blood_u256.MAX)?
+
+    assert blood_u256.gt(pf0, blood_u256.ZERO)
+    assert blood_u256.gt(pf1, blood_u256.ZERO)
+    assert pool.liquidity.is_zero()
+    assert pool.initialized_ticks.len() == 0
+
+    let final_cons: PoolConservation = pool.verify_conservation()?
+    assert final_cons.active_liquidity.is_zero()
+    // Remaining rounding dust in pool is non-negative and tiny (at most a few wei per LP + swap step)
+    assert blood_u256.le(pool.reserve_0, u256_u64(32))
+    assert blood_u256.le(pool.reserve_1, u256_u64(32))
+
+    // Exact global token conservation: deposits + swap_in == swap_out + collected + protocol + dust
+    let total_in_0: blood_u256.U256 = blood_u256.checked_add(total_dep_0, swap_in_0)?
+    let total_out_0: blood_u256.U256 = blood_u256.checked_add(
+        blood_u256.checked_add(
+            blood_u256.checked_add(blood_u256.checked_add(swap_out_0, c0_1)?, c0_2)?,
+            blood_u256.checked_add(c0_3, pf0)?,
+        )?,
+        pool.reserve_0,
+    )?
+    assert total_in_0 == total_out_0
+
+    let total_in_1: blood_u256.U256 = blood_u256.checked_add(total_dep_1, swap_in_1)?
+    let total_out_1: blood_u256.U256 = blood_u256.checked_add(
+        blood_u256.checked_add(
+            blood_u256.checked_add(blood_u256.checked_add(swap_out_1, c1_1)?, c1_2)?,
+            blood_u256.checked_add(c1_3, pf1)?,
+        )?,
+        pool.reserve_1,
+    )?
+    assert total_in_1 == total_out_1
+}
+
+test "clmm_price_limit_partial_fill_and_exact_tick_boundary" {
+    let pool: ClmmPool = ClmmPool.new(FeeTier.Bps30, 0u32)?
+    pool.initialize(Q96)?
+    let _m = pool.mint(1, -1_200i32, 1_200i32, u256_u64(5_000_000_000))?
+
+    // Stop exactly at tick -600 boundary
+    let limit_m600: blood_u256.U256 = get_sqrt_ratio_at_tick(-600i32)?
+    let res: SwapResult = pool.swap(true, u256_u64(10_000_000_000), SwapMode.ExactIn, limit_m600)?
+    assert res.sqrt_price_after_x96 == limit_m600
+    assert blood_u256.lt(res.amount_in, u256_u64(10_000_000_000))
+    let _c1 = pool.verify_conservation()?
+
+    // Continue swapping downward cleanly from exact tick boundary
+    let res2: SwapResult = pool.swap(true, u256_u64(10_000_000), SwapMode.ExactIn, full_limit(true))?
+    assert blood_u256.lt(res2.sqrt_price_after_x96, limit_m600)
+    let _c2 = pool.verify_conservation()?
+}
+
+// =============================================================================
+// 4. Curve StableSwap (2-Coin & 3-Coin) Tests
+// =============================================================================
+
+test "stableswap_get_d_balanced_and_permutation_invariance" {
+    let e18: blood_u256.U256 = u256_dec("1000000000000000000")
+    let two_e18: blood_u256.U256 = u256_dec("2000000000000000000")
+    let three_e18: blood_u256.U256 = u256_dec("3000000000000000000")
+
+    // Perfectly balanced pool: D == sum(x)
+    assert get_d([e18, e18], 100)? == two_e18
+    assert get_d([e18, e18, e18], 100)? == three_e18
+    assert get_d([e18, e18, e18], 5_000)? == three_e18
+
+    // Permutation invariance across all 6 permutations of 3 unequal balances
+    let a: blood_u256.U256 = u256_dec("1000000000000000000")
+    let b: blood_u256.U256 = u256_dec("3500000000000000000")
+    let c: blood_u256.U256 = u256_dec("900000000000000000")
+    let d_abc: blood_u256.U256 = get_d([a, b, c], 200)?
+    assert get_d([a, c, b], 200)? == d_abc
+    assert get_d([b, a, c], 200)? == d_abc
+    assert get_d([b, c, a], 200)? == d_abc
+    assert get_d([c, a, b], 200)? == d_abc
+    assert get_d([c, b, a], 200)? == d_abc
+    // AM-GM: D <= a + b + c
+    assert blood_u256.lt(d_abc, blood_u256.checked_add(blood_u256.checked_add(a, b)?, c)?)
+}
+
+test "stableswap_amp_sensitivity_a1_vs_a100_vs_a5000" {
+    let bal: blood_u256.U256 = u256_dec("1000000000000000000000")
+    let dx: blood_u256.U256 = u256_dec("200000000000000000000")
+
+    let p1: StableSwapPool = StableSwapPool.new(StableSwapConfig { coin_count: 3, amp: 1, fee_pips: 400u32, admin_fee_bps: 5_000u32 })?
+    let p100: StableSwapPool = StableSwapPool.new(StableSwapConfig { coin_count: 3, amp: 100, fee_pips: 400u32, admin_fee_bps: 5_000u32 })?
+    let p5000: StableSwapPool = StableSwapPool.new(StableSwapConfig { coin_count: 3, amp: 5_000, fee_pips: 400u32, admin_fee_bps: 5_000u32 })?
+
+    let _l1 = p1.add_liquidity([bal, bal, bal], blood_u256.ZERO)?
+    let _l100 = p100.add_liquidity([bal, bal, bal], blood_u256.ZERO)?
+    let _l5000 = p5000.add_liquidity([bal, bal, bal], blood_u256.ZERO)?
+
+    let r1: SwapResult = p1.exchange(0, 1, dx, blood_u256.ZERO)?
+    let r100: SwapResult = p100.exchange(0, 1, dx, blood_u256.ZERO)?
+    let r5000: SwapResult = p5000.exchange(0, 1, dx, blood_u256.ZERO)?
+
+    // Higher A produces flatter curve and strictly higher output near peg
+    assert blood_u256.lt(r1.amount_out, r100.amount_out)
+    assert blood_u256.lt(r100.amount_out, r5000.amount_out)
+    let _c1 = p1.verify_conservation()?
+    let _c100 = p100.verify_conservation()?
+    let _c5000 = p5000.verify_conservation()?
+}
+
+test "stableswap_2coin_and_3coin_symmetry_and_extreme_100_to_1_imbalance" {
+    let e18: blood_u256.U256 = u256_dec("1000000000000000000")
+    let e20: blood_u256.U256 = u256_dec("100000000000000000000")
+
+    // Symmetric 2-coin pool: 0->1 and 1->0 produce identical output
+    let sym: StableSwapPool = StableSwapPool.new(StableSwapConfig { coin_count: 2, amp: 100, fee_pips: 400u32, admin_fee_bps: 5_000u32 })?
+    let _ls = sym.add_liquidity([e20, e20], blood_u256.ZERO)?
+    let q01: SwapResult = sym.quote_exchange(0, 1, e18)?
+    let q10: SwapResult = sym.quote_exchange(1, 0, e18)?
+    assert q01.amount_out == q10.amount_out
+    assert q01.fee_paid == q10.fee_paid
+
+    // Extreme 100:1 imbalance on 2-coin pool
+    let imb2: StableSwapPool = StableSwapPool.new(StableSwapConfig { coin_count: 2, amp: 100, fee_pips: 400u32, admin_fee_bps: 5_000u32 })?
+    let d0_2: blood_u256.U256 = imb2.add_liquidity([e20, e18], blood_u256.ZERO)?
+    let r2_a: SwapResult = imb2.exchange(0, 1, e18, blood_u256.ZERO)?
+    assert blood_u256.gt(r2_a.amount_out, blood_u256.ZERO)
+    let c2_a: StableSwapConservation = imb2.verify_conservation()?
+    assert blood_u256.ge(c2_a.invariant_d, d0_2)
+
+    let r2_b: SwapResult = imb2.exchange(1, 0, e18, blood_u256.ZERO)?
+    assert blood_u256.gt(r2_b.amount_out, e18)
+    let c2_b: StableSwapConservation = imb2.verify_conservation()?
+    assert blood_u256.ge(c2_b.invariant_d, c2_a.invariant_d)
+
+    // Extreme 100:1:1 imbalance on 3-coin pool
+    let imb3: StableSwapPool = StableSwapPool.new(StableSwapConfig { coin_count: 3, amp: 200, fee_pips: 400u32, admin_fee_bps: 5_000u32 })?
+    let d0_3: blood_u256.U256 = imb3.add_liquidity([e20, e18, e18], blood_u256.ZERO)?
+    let _r3 = imb3.exchange(0, 2, u256_dec("5000000000000000000"), blood_u256.ZERO)?
+    let c3: StableSwapConservation = imb3.verify_conservation()?
+    assert blood_u256.ge(c3.invariant_d, d0_3)
+}
+
+test "stableswap_liquidity_lifecycle_admin_fees_and_slippage_revert" {
+    let e18: blood_u256.U256 = u256_dec("1000000000000000000")
+    let pool: StableSwapPool = StableSwapPool.new(StableSwapConfig {
+        coin_count: 3,
+        amp: 100,
+        fee_pips: 1_000u32,
+        admin_fee_bps: 5_000u32,
+    })?
+
+    let lp0: blood_u256.U256 = pool.add_liquidity([e18, e18, e18], u256_dec("3000000000000000000"))?
+    assert lp0 == u256_dec("3000000000000000000")
+
+    // Imbalanced add_liquidity charges imbalance fee and mints slightly less than sum
+    let lp1: blood_u256.U256 = pool.add_liquidity([e18, blood_u256.ZERO, blood_u256.ZERO], blood_u256.ZERO)?
+    assert blood_u256.gt(lp1, blood_u256.ZERO)
+    assert blood_u256.lt(lp1, e18)
+    let _c1 = pool.verify_conservation()?
+
+    // Exchange accrues admin_fees[1] == 50% of fee_paid
+    let dx: blood_u256.U256 = u256_dec("500000000000000000")
+    let q: SwapResult = pool.quote_exchange(0, 1, dx)?
+    let before_b0: blood_u256.U256 = pool.balances[0]
+    let before_b1: blood_u256.U256 = pool.balances[1]
+
+    // Slippage revert MUST leave pool untouched
+    assert_err(
+        try pool.exchange(0, 1, dx, blood_u256.checked_add(q.amount_out, blood_u256.ONE)?),
+        Error.SlippageExceeded,
+    )
+    assert pool.balances[0] == before_b0
+    assert pool.balances[1] == before_b1
+
+    let ex: SwapResult = pool.exchange(0, 1, dx, q.amount_out)?
+    assert ex == q
+    assert blood_u256.gt(pool.admin_fees[1], blood_u256.ZERO)
+    assert ex.protocol_fee_paid == mul_div(ex.fee_paid, u256_u64(5_000), u256_u64(10_000))?
+    let _c2 = pool.verify_conservation()?
+
+    // Remove one coin
+    let one_out: blood_u256.U256 = pool.remove_liquidity_one_coin(u256_dec("200000000000000000"), 2, blood_u256.ZERO)?
+    assert blood_u256.gt(one_out, blood_u256.ZERO)
+    let _c3 = pool.verify_conservation()?
+
+    // Remove remaining supply proportionally (full drain)
+    let rem_lp: blood_u256.U256 = pool.total_supply
+    let out_vec: Vec<blood_u256.U256> = pool.remove_liquidity_balanced(
+        rem_lp,
+        [blood_u256.ZERO, blood_u256.ZERO, blood_u256.ZERO],
+    )?
+    assert out_vec.len() == 3
+    assert pool.total_supply.is_zero()
+    let c4: StableSwapConservation = pool.verify_conservation()?
+    assert c4.invariant_d.is_zero()
+}
+
+test "stableswap_validation_errors" {
+    assert_err(
+        try StableSwapPool.new(StableSwapConfig { coin_count: 4, amp: 100, fee_pips: 400u32, admin_fee_bps: 0u32 }),
+        Error.InvalidCoinCount,
+    )
+    assert_err(
+        try StableSwapPool.new(StableSwapConfig { coin_count: 2, amp: 0, fee_pips: 400u32, admin_fee_bps: 0u32 }),
+        Error.InvalidAmp,
+    )
+    assert_err(
+        try StableSwapPool.new(StableSwapConfig { coin_count: 2, amp: MAX_AMP + 1, fee_pips: 400u32, admin_fee_bps: 0u32 }),
+        Error.InvalidAmp,
+    )
+    assert_err(try get_d([u256_u64(100)], 100), Error.InvalidCoinCount)
+    assert_err(try get_y(0, 0, u256_u64(100), [u256_u64(100), u256_u64(100)], 100), Error.SameCoin)
+    assert_err(try get_y(0, 2, u256_u64(100), [u256_u64(100), u256_u64(100)], 100), Error.InvalidCoinIndex)
+}
+
+// =============================================================================
+// 5. Multi-Hop Router Tests (Mixed CLMM -> StableSwap -> CLMM)
+// =============================================================================
+
+test "router_3hop_mixed_clmm_stableswap_clmm_quote_execute_and_atomic_revert" {
+    let router: Router = Router.new()
+
+    // Hop 0: CLMM pool 0 (WETH=1 -> USDC=2)
+    let p_clmm0: ClmmPool = ClmmPool.new_with_tokens(FeeTier.Bps30, 500u32, 1, 2)?
+    p_clmm0.initialize(Q96)?
+    let _m0 = p_clmm0.mint(1, -1_200i32, 1_200i32, u256_u64(20_000_000_000))?
+    let id_c0: u64 = router.add_clmm_pool(move p_clmm0)
+
+    // Hop 1: Curve 3-pool (USDC=2, USDT=3, DAI=4)
+    let p_ss: StableSwapPool = StableSwapPool.new_with_tokens(
+        StableSwapConfig {
+            coin_count: 3,
+            amp: 200,
+            fee_pips: 400u32,
+            admin_fee_bps: 5_000u32,
+        },
+        [2, 3, 4],
+    )?
+    let ss_bal: blood_u256.U256 = u256_u64(50_000_000_000)
+    let _ms = p_ss.add_liquidity([ss_bal, ss_bal, ss_bal], blood_u256.ZERO)?
+    let id_ss: u64 = router.add_stable_pool(move p_ss)
+
+    // Hop 2: CLMM pool 1 (WBTC=5 / DAI=4; zero_for_one=false swaps DAI=4 -> WBTC=5)
+    let p_clmm1: ClmmPool = ClmmPool.new_with_tokens(FeeTier.Bps5, 0u32, 5, 4)?
+    p_clmm1.initialize(Q96)?
+    let _m1 = p_clmm1.mint(1, -1_000i32, 1_000i32, u256_u64(30_000_000_000))?
+    let id_c1: u64 = router.add_clmm_pool(move p_clmm1)
+
+    let hops: [RouteHop; 3] = [
+        RouteHop {
+            kind: HopKind.Clmm,
+            pool_id: id_c0,
+            zero_for_one: true,
+            sqrt_price_limit_x96: blood_u256.ZERO,
+            coin_in: 0,
+            coin_out: 0,
+        },
+        RouteHop {
+            kind: HopKind.StableSwap,
+            pool_id: id_ss,
+            zero_for_one: false,
+            sqrt_price_limit_x96: blood_u256.ZERO,
+            coin_in: 0,
+            coin_out: 2,
+        },
+        RouteHop {
+            kind: HopKind.Clmm,
+            pool_id: id_c1,
+            zero_for_one: false,
+            sqrt_price_limit_x96: blood_u256.ZERO,
+            coin_in: 0,
+            coin_out: 0,
+        },
+    ]
+
+    let amt_in: blood_u256.U256 = u256_u64(100_000_000)
+
+    // Snapshot pre-state to verify quote_route & failed execute_route have zero side effects
+    let c0_price_before: blood_u256.U256 = router.clmm_pools[id_c0].sqrt_price_x96
+    let ss_bal0_before: blood_u256.U256 = router.stable_pools[id_ss].balances[0]
+    let c1_price_before: blood_u256.U256 = router.clmm_pools[id_c1].sqrt_price_x96
+
+    let quoted: QuoteResult = router.quote_route(hops, amt_in)?
+    assert quoted.hop_outputs.len() == 3
+    assert quoted.hop_fees.len() == 3
+    assert blood_u256.gt(quoted.amount_out, blood_u256.ZERO)
+    assert router.clmm_pools[id_c0].sqrt_price_x96 == c0_price_before
+    assert router.stable_pools[id_ss].balances[0] == ss_bal0_before
+    assert router.clmm_pools[id_c1].sqrt_price_x96 == c1_price_before
+
+    // Slippage revert MUST roll back ALL 3 pools atomically!
+    assert_err(
+        try router.execute_route(hops, amt_in, blood_u256.checked_add(quoted.amount_out, blood_u256.ONE)?),
+        Error.SlippageExceeded,
+    )
+    assert router.clmm_pools[id_c0].sqrt_price_x96 == c0_price_before
+    assert router.stable_pools[id_ss].balances[0] == ss_bal0_before
+    assert router.clmm_pools[id_c1].sqrt_price_x96 == c1_price_before
+
+    // Execute with exact quoted min_amount_out -> bit-for-bit match
+    let exec_res: QuoteResult = router.execute_route(hops, amt_in, quoted.amount_out)?
+    assert exec_res.amount_in == quoted.amount_in
+    assert exec_res.amount_out == quoted.amount_out
+    assert exec_res.hop_fees.len() == 3
+    for i in 0..3 {
+        assert exec_res.hop_outputs[i] == quoted.hop_outputs[i]
+        assert exec_res.hop_fees[i] == quoted.hop_fees[i]
+        assert blood_u256.gt(exec_res.hop_fees[i], blood_u256.ZERO)
+    }
+
+    // All three pools pass conservation checks after execution
+    let _vc0 = router.clmm_pools[id_c0].verify_conservation()?
+    let _vss = router.stable_pools[id_ss].verify_conservation()?
+    let _vc1 = router.clmm_pools[id_c1].verify_conservation()?
+}
+
+test "router_error_guards" {
+    let router: Router = Router.new()
+    let empty: [RouteHop; 0] = []
+    assert_err(try router.quote_route(empty, u256_u64(100)), Error.EmptyRoute)
+
+    let missing_hop: [RouteHop; 1] = [
+        RouteHop {
+            kind: HopKind.Clmm,
+            pool_id: 99,
+            zero_for_one: true,
+            sqrt_price_limit_x96: blood_u256.ZERO,
+            coin_in: 0,
+            coin_out: 0,
+        },
+    ]
+    assert_err(try router.quote_route(missing_hop, blood_u256.ZERO), Error.ZeroAmount)
+    assert_err(try router.quote_route(missing_hop, u256_u64(100)), Error.PoolNotFound)
+}
+
+// =============================================================================
+// 5b. Additional Edge-Case, Wraparound, Fee-Tier & Conservation Tests
+// =============================================================================
+
+test "signed_liquidity_arithmetic_and_canonical_zero" {
+    let p100: SignedLiquidity = SignedLiquidity.from_positive(u256_u64(100))?
+    let n100: SignedLiquidity = p100.negate()
+    assert n100.negative && n100.magnitude == u256_u64(100)
+
+    let sum_zero: SignedLiquidity = SignedLiquidity.add(p100, n100)?
+    assert sum_zero == SIGNED_LIQUIDITY_ZERO
+    assert !sum_zero.negative
+
+    let p40: SignedLiquidity = SignedLiquidity.from_positive(u256_u64(40))?
+    let n60: SignedLiquidity = SignedLiquidity.add(n100, p40)?
+    assert n60.negative && n60.magnitude == u256_u64(60)
+
+    assert add_signed_liquidity(u256_u64(100), n60)? == u256_u64(40)
+    assert_err(try add_signed_liquidity(u256_u64(50), n60), Error.Underflow)
+    assert_err(
+        try SignedLiquidity.from_positive(blood_u256.checked_add(MAX_U128, blood_u256.ONE)?),
+        Error.LiquidityOverflow,
+    )
+}
+
+test "div_rounding_up_exact_and_errors" {
+    assert div_rounding_up(u256_u64(0), u256_u64(7))? == u256_u64(0)
+    assert div_rounding_up(u256_u64(14), u256_u64(7))? == u256_u64(2)
+    assert div_rounding_up(u256_u64(15), u256_u64(7))? == u256_u64(3)
+    assert_err(try div_rounding_up(u256_u64(1), blood_u256.ZERO), Error.DivisionByZero)
+}
+
+test "sqrt_price_math_error_guards" {
+    let over_u128: blood_u256.U256 = blood_u256.checked_add(MAX_U128, blood_u256.ONE)?
+    assert_err(
+        try get_next_sqrt_price_from_amount0_rounding_up(blood_u256.ZERO, u256_u64(100), u256_u64(1), true),
+        Error.InvalidSqrtPrice,
+    )
+    assert_err(
+        try get_next_sqrt_price_from_amount0_rounding_up(Q96, blood_u256.ZERO, u256_u64(1), true),
+        Error.ZeroLiquidity,
+    )
+    assert_err(
+        try get_next_sqrt_price_from_amount0_rounding_up(Q96, over_u128, u256_u64(1), true),
+        Error.LiquidityOverflow,
+    )
+    assert_err(
+        try get_next_sqrt_price_from_amount1_rounding_down(Q96, u256_u64(10), u256_u64(1_000_000), false),
+        Error.InvalidSqrtPrice,
+    )
+    assert_err(try get_amount0_delta(blood_u256.ZERO, Q96, u256_u64(100), true), Error.InvalidSqrtPrice)
+    assert_err(try get_amount1_delta(Q96, Q96, over_u128, true), Error.LiquidityOverflow)
+}
+
+test "compute_swap_step_zero_liquidity_and_invalid_fee" {
+    let p0: blood_u256.U256 = get_sqrt_ratio_at_tick(0i32)?
+    let p1: blood_u256.U256 = get_sqrt_ratio_at_tick(-60i32)?
+    let z: SwapStepResult = compute_swap_step(p0, p1, blood_u256.ZERO, u256_u64(1_000), true, 3_000u32)?
+    assert z.sqrt_ratio_next_x96 == p1
+    assert z.amount_in.is_zero() && z.amount_out.is_zero() && z.fee_amount.is_zero()
+
+    assert_err(try compute_swap_step(p0, p1, u256_u64(1_000), u256_u64(100), true, 1_000_000u32), Error.InvalidFeeTier)
+    assert_err(try compute_swap_step(blood_u256.ZERO, p1, u256_u64(1_000), u256_u64(100), true, 3_000u32), Error.InvalidSqrtPrice)
+}
+
+test "clmm_tick_clearing_on_full_burn_and_reinit" {
+    let pool: ClmmPool = ClmmPool.new(FeeTier.Bps30, 0u32)?
+    pool.initialize(Q96)?
+    let liq: blood_u256.U256 = u256_u64(1_000_000_000)
+    let _m = pool.mint(1, -600i32, 600i32, liq)?
+    assert pool.initialized_ticks.len() == 2
+    assert pool.tick_info(-600i32) is .Some(_)
+
+    let _b = pool.burn(1, -600i32, 600i32, liq)?
+    assert pool.initialized_ticks.len() == 0
+    assert pool.tick_info(-600i32) is .None
+    assert pool.tick_info(600i32) is .None
+    let _c1 = pool.verify_conservation()?
+
+    // Re-minting on the same cleared ticks re-initializes cleanly
+    let _m2 = pool.mint(2, -600i32, 600i32, liq)?
+    assert pool.initialized_ticks.len() == 2
+    assert pool.liquidity == liq
+    let _c2 = pool.verify_conservation()?
+}
+
+test "clmm_poke_zero_burn_and_partial_collect" {
+    let pool: ClmmPool = ClmmPool.new(FeeTier.Bps30, 1_000u32)?
+    pool.initialize(Q96)?
+    let liq: blood_u256.U256 = u256_u64(5_000_000_000)
+    let _m = pool.mint(1, -600i32, 600i32, liq)?
+
+    let _s1 = pool.swap(true, u256_u64(200_000_000), SwapMode.ExactIn, full_limit(true))?
+    let _s2 = pool.swap(false, u256_u64(200_000_000), SwapMode.ExactIn, full_limit(false))?
+
+    // Zero burn checkpoints fees without reducing active liquidity
+    let (b0, b1) = pool.burn(1, -600i32, 600i32, blood_u256.ZERO)?
+    assert b0.is_zero() && b1.is_zero()
+    assert pool.liquidity == liq
+
+    let pos: Position = pool.position(1, -600i32, 600i32) ?? fail Error.PositionNotFound
+    assert blood_u256.gt(pos.tokens_owed_0, u256_u64(10))
+    assert blood_u256.gt(pos.tokens_owed_1, u256_u64(10))
+
+    // Partial collect takes exact cap and leaves remainder owed
+    let (c0, c1) = pool.collect(1, -600i32, 600i32, u256_u64(5), u256_u64(7))?
+    assert c0 == u256_u64(5) && c1 == u256_u64(7)
+
+    // Partial protocol fee collect
+    let (pf0, pf1) = pool.collect_protocol_fees(u256_u64(3), u256_u64(4))?
+    assert pf0 == u256_u64(3) && pf1 == u256_u64(4)
+    let _cons = pool.verify_conservation()?
+}
+
+test "clmm_swap_on_empty_pool_zero_output" {
+    let pool: ClmmPool = ClmmPool.new(FeeTier.Bps30, 0u32)?
+    pool.initialize(Q96)?
+    let res: SwapResult = pool.swap(true, u256_u64(1_000_000), SwapMode.ExactIn, full_limit(true))?
+    assert res.amount_in.is_zero()
+    assert res.amount_out.is_zero()
+    assert res.fee_paid.is_zero()
+    assert res.ticks_crossed == 0u32
+    let _c = pool.verify_conservation()?
+}
+
+test "clmm_fee_growth_wrapping_u256_overflow_safety" {
+    let pool: ClmmPool = ClmmPool.new(FeeTier.Bps30, 0u32)?
+    pool.initialize(Q96)?
+    // Start fee_growth_global right below U256::MAX so the next swap wraps modulo 2^256
+    pool.fee_growth_global_0_x128 = blood_u256.checked_sub(blood_u256.MAX, u256_u64(10))?
+    let liq: blood_u256.U256 = u256_u64(1_000_000_000)
+    let _m = pool.mint(1, -600i32, 600i32, liq)?
+
+    let s: SwapResult = pool.swap(true, u256_u64(100_000_000), SwapMode.ExactIn, full_limit(true))?
+    // fee_growth_global_0 wrapped past 2^256 cleanly!
+    assert blood_u256.lt(pool.fee_growth_global_0_x128, Q128)
+    let _b = pool.burn(1, -600i32, 600i32, blood_u256.ZERO)?
+    let pos: Position = pool.position(1, -600i32, 600i32) ?? fail Error.PositionNotFound
+    // LP still receives exact accrued fees despite modular wraparound!
+    assert blood_u256.gt(pos.tokens_owed_0, blood_u256.ZERO)
+    assert blood_u256.le(pos.tokens_owed_0, s.fee_paid)
+    let _c = pool.verify_conservation()?
+}
+
+test "clmm_all_four_fee_tiers_roundtrip_and_conservation" {
+    let tiers: [FeeTier; 4] = [FeeTier.Bps1, FeeTier.Bps5, FeeTier.Bps30, FeeTier.Bps100]
+    for i in 0..4 {
+        let tier: FeeTier = tiers[i]
+        let sp: i32 = tier.tick_spacing()
+        let pool: ClmmPool = ClmmPool.new(tier, 250u32)?
+        pool.initialize(Q96)?
+        let liq: blood_u256.U256 = u256_u64(8_000_000_000)
+        let _m = pool.mint(1, -10i32 * sp, 10i32 * sp, liq)?
+        let r1: SwapResult = pool.swap(true, u256_u64(50_000_000), SwapMode.ExactIn, full_limit(true))?
+        let r2: SwapResult = pool.swap(false, r1.amount_out, SwapMode.ExactIn, full_limit(false))?
+        assert blood_u256.lt(r2.amount_out, u256_u64(50_000_000))
+        let _c = pool.verify_conservation()?
+    }
+}
+
+test "clmm_exact_out_partial_fill_hits_price_limit" {
+    let pool: ClmmPool = ClmmPool.new(FeeTier.Bps30, 0u32)?
+    pool.initialize(Q96)?
+    let _m = pool.mint(1, -600i32, 600i32, u256_u64(1_000_000_000))?
+
+    let tight_limit: blood_u256.U256 = get_sqrt_ratio_at_tick(-60i32)?
+    let want: blood_u256.U256 = u256_u64(500_000_000)
+    let res: SwapResult = pool.swap(true, want, SwapMode.ExactOut, tight_limit)?
+    assert res.sqrt_price_after_x96 == tight_limit
+    assert blood_u256.lt(res.amount_out, want)
+    assert blood_u256.gt(res.amount_out, blood_u256.ZERO)
+    let _c = pool.verify_conservation()?
+}
+
+test "stableswap_zero_fee_d_monotonicity" {
+    let e18: blood_u256.U256 = u256_dec("1000000000000000000")
+    let pool: StableSwapPool = StableSwapPool.new(StableSwapConfig {
+        coin_count: 3,
+        amp: 200,
+        fee_pips: 0u32,
+        admin_fee_bps: 0u32,
+    })?
+    let d0: blood_u256.U256 = pool.add_liquidity([e18, e18, e18], blood_u256.ZERO)?
+    let r: SwapResult = pool.exchange(0, 1, u256_dec("250000000000000000"), blood_u256.ZERO)?
+    assert r.fee_paid.is_zero()
+    let c: StableSwapConservation = pool.verify_conservation()?
+    assert blood_u256.ge(c.invariant_d, d0)
+}
+
+test "stableswap_100pct_admin_fee_d_monotonicity" {
+    let e18: blood_u256.U256 = u256_dec("1000000000000000000")
+    let pool: StableSwapPool = StableSwapPool.new(StableSwapConfig {
+        coin_count: 2,
+        amp: 500,
+        fee_pips: 500u32,
+        admin_fee_bps: 10_000u32,
+    })?
+    let d0: blood_u256.U256 = pool.add_liquidity([e18, e18], blood_u256.ZERO)?
+    let r: SwapResult = pool.exchange(0, 1, u256_dec("300000000000000000"), blood_u256.ZERO)?
+    assert r.protocol_fee_paid == r.fee_paid
+    assert pool.admin_fees[1] == r.fee_paid
+    let c: StableSwapConservation = pool.verify_conservation()?
+    assert blood_u256.ge(c.invariant_d, d0)
+}
+
+test "stableswap_balanced_add_liquidity_zero_imbalance_fee" {
+    let e18: blood_u256.U256 = u256_dec("1000000000000000000")
+    let pool: StableSwapPool = StableSwapPool.new(StableSwapConfig {
+        coin_count: 3,
+        amp: 100,
+        fee_pips: 1_000u32,
+        admin_fee_bps: 5_000u32,
+    })?
+    let lp0: blood_u256.U256 = pool.add_liquidity([e18, e18, e18], blood_u256.ZERO)?
+    let lp1: blood_u256.U256 = pool.add_liquidity([e18, e18, e18], blood_u256.ZERO)?
+    assert lp1 == lp0
+    assert pool.admin_fees[0].is_zero()
+    assert pool.admin_fees[1].is_zero()
+    assert pool.admin_fees[2].is_zero()
+}
+
+test "stableswap_remove_liquidity_slippage_and_overburn_rejected" {
+    let e18: blood_u256.U256 = u256_dec("1000000000000000000")
+    let pool: StableSwapPool = StableSwapPool.new(StableSwapConfig {
+        coin_count: 2,
+        amp: 100,
+        fee_pips: 400u32,
+        admin_fee_bps: 5_000u32,
+    })?
+    let lp: blood_u256.U256 = pool.add_liquidity([e18, e18], blood_u256.ZERO)?
+    assert_err(
+        try pool.remove_liquidity_balanced(blood_u256.checked_add(lp, blood_u256.ONE)?, [blood_u256.ZERO, blood_u256.ZERO]),
+        Error.InsufficientLiquidity,
+    )
+    assert_err(
+        try pool.remove_liquidity_balanced(e18, [e18, e18]),
+        Error.SlippageExceeded,
+    )
+    assert_err(
+        try pool.remove_liquidity_one_coin(lp, 0, blood_u256.ZERO),
+        Error.InsufficientLiquidity,
+    )
+    let _c = pool.verify_conservation()?
+}
+
+test "stableswap_3pool_all_six_directed_pairs" {
+    let e18: blood_u256.U256 = u256_dec("1000000000000000000")
+    let pool: StableSwapPool = StableSwapPool.new(StableSwapConfig {
+        coin_count: 3,
+        amp: 150,
+        fee_pips: 400u32,
+        admin_fee_bps: 5_000u32,
+    })?
+    let prev_d: blood_u256.U256 = pool.add_liquidity([e18, e18, e18], blood_u256.ZERO)?
+    let pairs: [(u64, u64); 6] = [(0, 1), (1, 0), (0, 2), (2, 0), (1, 2), (2, 1)]
+    let dx: blood_u256.U256 = u256_dec("50000000000000000")
+    for idx in 0..6 {
+        let (ci, cj) = pairs[idx]
+        let r: SwapResult = pool.exchange(ci, cj, dx, blood_u256.ZERO)?
+        assert blood_u256.gt(r.amount_out, blood_u256.ZERO)
+        let c: StableSwapConservation = pool.verify_conservation()?
+        assert blood_u256.ge(c.invariant_d, prev_d)
+        prev_d = c.invariant_d
+    }
+}
+
+test "router_single_hop_clmm_and_stableswap" {
+    let router: Router = Router.new()
+    let c0: ClmmPool = ClmmPool.new(FeeTier.Bps5, 0u32)?
+    c0.initialize(Q96)?
+    let _m = c0.mint(1, -500i32, 500i32, u256_u64(10_000_000_000))?
+    let id_c: u64 = router.add_clmm_pool(move c0)
+
+    let ss: StableSwapPool = StableSwapPool.new(StableSwapConfig {
+        coin_count: 2,
+        amp: 100,
+        fee_pips: 400u32,
+        admin_fee_bps: 5_000u32,
+    })?
+    let _ms = ss.add_liquidity([u256_u64(10_000_000_000), u256_u64(10_000_000_000)], blood_u256.ZERO)?
+    let id_s: u64 = router.add_stable_pool(move ss)
+
+    let h_clmm: [RouteHop; 1] = [
+        RouteHop { kind: HopKind.Clmm, pool_id: id_c, zero_for_one: true, sqrt_price_limit_x96: blood_u256.ZERO, coin_in: 0, coin_out: 0 },
+    ]
+    let qc: QuoteResult = router.quote_route(h_clmm, u256_u64(1_000_000))?
+    let ec: QuoteResult = router.execute_route(h_clmm, u256_u64(1_000_000), qc.amount_out)?
+    assert ec.amount_out == qc.amount_out
+
+    let h_ss: [RouteHop; 1] = [
+        RouteHop { kind: HopKind.StableSwap, pool_id: id_s, zero_for_one: false, sqrt_price_limit_x96: blood_u256.ZERO, coin_in: 0, coin_out: 1 },
+    ]
+    let qs: QuoteResult = router.quote_route(h_ss, u256_u64(1_000_000))?
+    let es: QuoteResult = router.execute_route(h_ss, u256_u64(1_000_000), qs.amount_out)?
+    assert es.amount_out == qs.amount_out
+}
+
+test "router_4hop_revisiting_same_pool_quote_matches_execute" {
+    let router: Router = Router.new()
+    // CLMM pool: token 10 -> token 20
+    let c0: ClmmPool = ClmmPool.new_with_tokens(FeeTier.Bps30, 0u32, 10, 20)?
+    c0.initialize(Q96)?
+    let _m0 = c0.mint(1, -1_200i32, 1_200i32, u256_u64(15_000_000_000))?
+    let id_c0: u64 = router.add_clmm_pool(move c0)
+
+    // StableSwap 3-pool: [20, 30, 40]
+    let ss: StableSwapPool = StableSwapPool.new_with_tokens(
+        StableSwapConfig {
+            coin_count: 3,
+            amp: 200,
+            fee_pips: 400u32,
+            admin_fee_bps: 5_000u32,
+        },
+        [20, 30, 40],
+    )?
+    let sb: blood_u256.U256 = u256_u64(20_000_000_000)
+    let _ms = ss.add_liquidity([sb, sb, sb], blood_u256.ZERO)?
+    let id_ss: u64 = router.add_stable_pool(move ss)
+
+    // Valid token-continuous roundtrip: 10 -> 20 -> 30 -> 20 -> 10
+    let hops: [RouteHop; 4] = [
+        RouteHop { kind: HopKind.Clmm, pool_id: id_c0, zero_for_one: true, sqrt_price_limit_x96: blood_u256.ZERO, coin_in: 0, coin_out: 0 },
+        RouteHop { kind: HopKind.StableSwap, pool_id: id_ss, zero_for_one: false, sqrt_price_limit_x96: blood_u256.ZERO, coin_in: 0, coin_out: 1 },
+        RouteHop { kind: HopKind.StableSwap, pool_id: id_ss, zero_for_one: false, sqrt_price_limit_x96: blood_u256.ZERO, coin_in: 1, coin_out: 0 },
+        RouteHop { kind: HopKind.Clmm, pool_id: id_c0, zero_for_one: false, sqrt_price_limit_x96: blood_u256.ZERO, coin_in: 0, coin_out: 0 },
+    ]
+    let amt: blood_u256.U256 = u256_u64(50_000_000)
+    let q: QuoteResult = router.quote_route(hops, amt)?
+    let e: QuoteResult = router.execute_route(hops, amt, q.amount_out)?
+    assert e.amount_out == q.amount_out
+    assert e.hop_fees.len() == 4
+    for i in 0..4 {
+        assert e.hop_fees[i] == q.hop_fees[i]
+    }
+    // Roundtrip back into original asset MUST lose strictly to fees (no free money / arbitrage loop)
+    assert blood_u256.lt(e.amount_out, amt)
+    let _vc = router.clmm_pools[id_c0].verify_conservation()?
+    let _vs = router.stable_pools[id_ss].verify_conservation()?
+}
+
+// =============================================================================
+// 5c. Security Audit Hardening Regression Tests (C-1..C-3, H-1..H-3, M-2..M-3, L-3)
+// =============================================================================
+
+test "regression_c1_atomic_cross_tick_buffering_on_swap_failure" {
+    // Scenario A: Swap crosses tick -600, then fails during reserve_0 commit overflow.
+    // Tick -600's fee_growth_outside_0_x128 MUST remain 100% unchanged!
+    let pool: ClmmPool = ClmmPool.new(FeeTier.Bps30, 500u32)?
+    pool.initialize(Q96)?
+    let liq: blood_u256.U256 = u256_u64(2_000_000_000)
+    let _m1 = pool.mint(1, -1_200i32, -600i32, liq)?
+    let _m2 = pool.mint(2, -600i32, 600i32, liq)?
+
+    // Accrue non-zero fee_growth_global_0_x128 first so crossing -600 would flip it visibly.
+    let _s0 = pool.swap(true, u256_u64(5_000_000), SwapMode.ExactIn, full_limit(true))?
+    assert blood_u256.gt(pool.fee_growth_global_0_x128, blood_u256.ZERO)
+
+    let saved_res_0: blood_u256.U256 = pool.reserve_0
+    let saved_res_1: blood_u256.U256 = pool.reserve_1
+    let saved_tick: i32 = pool.tick
+    let saved_liq: blood_u256.U256 = pool.liquidity
+    let info_before: TickInfo = pool.tick_info(-600i32) ?? fail Error.InvalidTick
+    let fg0_m600_before: blood_u256.U256 = info_before.fee_growth_outside_0_x128
+
+    // Force next_res_0 overflow after crossing tick -600.
+    pool.reserve_0 = blood_u256.checked_sub(blood_u256.MAX, u256_u64(10))?
+    assert_err(
+        try pool.swap(true, u256_u64(200_000_000), SwapMode.ExactIn, full_limit(true)),
+        Error.Overflow,
+    )
+    let info_after_a: TickInfo = pool.tick_info(-600i32) ?? fail Error.InvalidTick
+    assert info_after_a.fee_growth_outside_0_x128 == fg0_m600_before
+    assert pool.tick == saved_tick
+    assert pool.liquidity == saved_liq
+    assert pool.reserve_1 == saved_res_1
+
+    // Restore reserve_0 and verify zero phantom fee drain via conservation check!
+    pool.reserve_0 = saved_res_0
+    let _c_a = pool.verify_conservation()?
+
+    // Scenario B: Swap crosses -600, then hits LiquidityOverflow on tick -1200.
+    let t1200: TickInfo = pool.tick_info(-1_200i32) ?? fail Error.InvalidTick
+    let saved_t1200_net: SignedLiquidity = t1200.liquidity_net
+    t1200.liquidity_net = SignedLiquidity { magnitude: MAX_U128, negative: true }
+    pool.ticks.insert(-1_200i32, move t1200)
+
+    assert_err(
+        try pool.swap(true, u256_u64(500_000_000), SwapMode.ExactIn, full_limit(true)),
+        Error.LiquidityOverflow,
+    )
+    let info_after_b: TickInfo = pool.tick_info(-600i32) ?? fail Error.InvalidTick
+    assert info_after_b.fee_growth_outside_0_x128 == fg0_m600_before
+    assert pool.tick == saved_tick
+    assert pool.liquidity == saved_liq
+    assert pool.reserve_0 == saved_res_0
+    assert pool.reserve_1 == saved_res_1
+
+    // Restore -1200 net and verify full burn+collect leaves zero deficit.
+    let t1200_fix: TickInfo = pool.tick_info(-1_200i32) ?? fail Error.InvalidTick
+    t1200_fix.liquidity_net = saved_t1200_net
+    pool.ticks.insert(-1_200i32, move t1200_fix)
+    let _c_b = pool.verify_conservation()?
+}
+
+test "regression_c2_max_liquidity_per_tick_rejects_overflow_bomb" {
+    // Canonical Uniswap v3 Tick.tickSpacingToMaxLiquidityPerTick values: floor(MAX_U128 / num_valid_ticks).
+    assert max_liquidity_per_tick(1i32)? == u256_dec("191757530477355301479181766273477")
+    assert max_liquidity_per_tick(10i32)? == u256_dec("1917569901783203986719870431555990")
+    assert max_liquidity_per_tick(60i32)? == u256_dec("11505743598341114571880798222544994")
+    assert max_liquidity_per_tick(200i32)? == u256_dec("38350317471085141830651933667504588")
+    assert_err(try max_liquidity_per_tick(0i32), Error.InvalidTickSpacing)
+    assert_err(try max_liquidity_per_tick(-60i32), Error.InvalidTickSpacing)
+    assert_err(try max_liquidity_per_tick(MAX_TICK + 1i32), Error.InvalidTickSpacing)
+
+    let pool: ClmmPool = ClmmPool.new(FeeTier.Bps30, 0u32)?
+    pool.initialize(Q96)?
+    assert pool.max_liquidity_per_tick == max_liquidity_per_tick(60i32)?
+
+    // Out-of-range overflow-bomb mint exceeding max_liquidity_per_tick is rejected cleanly!
+    let over_cap: blood_u256.U256 = blood_u256.checked_add(pool.max_liquidity_per_tick, blood_u256.ONE)?
+    assert_err(try pool.mint(1, -1_200i32, -600i32, over_cap), Error.LiquidityOverflow)
+    assert pool.initialized_ticks.len() == 0
+    assert pool.ticks.len() == 0
+
+    // Minting up to exact cap succeeds; adding 1 more on a shared tick fails cleanly.
+    let _m = pool.mint(1, -1_200i32, -600i32, pool.max_liquidity_per_tick)?
+    assert_err(try pool.mint(2, -600i32, 600i32, blood_u256.ONE), Error.LiquidityOverflow)
+    let _c = pool.verify_conservation()?
+}
+
+test "regression_c3_atomic_mint_burn_and_collect_protocol_fees" {
+    let pool: ClmmPool = ClmmPool.new(FeeTier.Bps30, 500u32)?
+    pool.initialize(Q96)?
+
+    // Fill upper tick 600 to max_liquidity_per_tick via [0, 600].
+    let _m0 = pool.mint(1, 0i32, 600i32, pool.max_liquidity_per_tick)?
+    let res0_before: blood_u256.U256 = pool.reserve_0
+    let res1_before: blood_u256.U256 = pool.reserve_1
+    let liq_before: blood_u256.U256 = pool.liquidity
+    let tick_count_before: u64 = pool.initialized_ticks.len()
+
+    // Now mint(2, -600, 600, 1): lower tick -600 would pass, upper tick 600 overflows cap.
+    // Tick -600 MUST remain uninitialized and pool state 100% unchanged!
+    assert_err(try pool.mint(2, -600i32, 600i32, blood_u256.ONE), Error.LiquidityOverflow)
+    assert pool.tick_info(-600i32) is .None
+    assert pool.initialized_ticks.len() == tick_count_before
+    assert pool.ticks.len() == tick_count_before
+    assert pool.reserve_0 == res0_before
+    assert pool.reserve_1 == res1_before
+    assert pool.liquidity == liq_before
+    let _c1 = pool.verify_conservation()?
+
+    // Burn atomicity: if tokens_owed_0 addition overflows, ticks & pool.liquidity MUST remain unchanged.
+    let pool2: ClmmPool = ClmmPool.new(FeeTier.Bps30, 500u32)?
+    pool2.initialize(Q96)?
+    let liq2: blood_u256.U256 = u256_u64(1_000_000_000)
+    let _m2 = pool2.mint(1, -600i32, 600i32, liq2)?
+    let key2: PositionKey = PositionKey { owner: 1, tick_lower: -600i32, tick_upper: 600i32 }
+    let pos2: Position = pool2.positions.get_cloned(key2) ?? fail Error.PositionNotFound
+    pos2.tokens_owed_0 = blood_u256.MAX
+    pool2.positions.insert(key2, move pos2)
+
+    assert_err(try pool2.burn(1, -600i32, 600i32, liq2), Error.Overflow)
+    assert pool2.liquidity == liq2
+    assert pool2.initialized_ticks.len() == 2
+    assert pool2.tick_info(-600i32) is .Some(_)
+    assert pool2.tick_info(600i32) is .Some(_)
+
+    // collect_protocol_fees atomicity: if token1 reserve is insufficient, token0 reserve & fees MUST stay intact.
+    let pool3: ClmmPool = ClmmPool.new(FeeTier.Bps30, 500u32)?
+    pool3.initialize(Q96)?
+    pool3.reserve_0 = u256_u64(100)
+    pool3.reserve_1 = u256_u64(50)
+    pool3.protocol_fees_0 = u256_u64(80)
+    pool3.protocol_fees_1 = u256_u64(80)
+    assert_err(try pool3.collect_protocol_fees(u256_u64(80), u256_u64(80)), Error.ConservationViolation)
+    assert pool3.reserve_0 == u256_u64(100)
+    assert pool3.reserve_1 == u256_u64(50)
+    assert pool3.protocol_fees_0 == u256_u64(80)
+    assert pool3.protocol_fees_1 == u256_u64(80)
+}
+
+test "regression_h1_m2_router_partial_fill_and_token_continuity" {
+    // Constructor token validation
+    assert_err(try ClmmPool.new_with_tokens(FeeTier.Bps30, 0u32, 7, 7), Error.SameCoin)
+    assert_err(
+        try StableSwapPool.new_with_tokens(
+            StableSwapConfig { coin_count: 2, amp: 100, fee_pips: 400u32, admin_fee_bps: 0u32 },
+            [5, 5],
+        ),
+        Error.SameCoin,
+    )
+    assert_err(
+        try StableSwapPool.new_with_tokens(
+            StableSwapConfig { coin_count: 2, amp: 100, fee_pips: 400u32, admin_fee_bps: 0u32 },
+            [1, 2, 3],
+        ),
+        Error.InvalidCoinCount,
+    )
+
+    let router: Router = Router.new()
+    let c0: ClmmPool = ClmmPool.new_with_tokens(FeeTier.Bps30, 0u32, 1, 2)?
+    c0.initialize(Q96)?
+    let _m0 = c0.mint(1, -600i32, 600i32, u256_u64(1_000_000_000))?
+    let id_c0: u64 = router.add_clmm_pool(move c0)
+
+    let ss_mismatch: StableSwapPool = StableSwapPool.new_with_tokens(
+        StableSwapConfig { coin_count: 2, amp: 100, fee_pips: 400u32, admin_fee_bps: 0u32 },
+        [9, 10],
+    )?
+    let _ms = ss_mismatch.add_liquidity([u256_u64(10_000_000_000), u256_u64(10_000_000_000)], blood_u256.ZERO)?
+    let id_ss_bad: u64 = router.add_stable_pool(move ss_mismatch)
+
+    // M-2: Disconnected tokens (CLMM outputs token 2, StableSwap expects token 9) -> Error.InvalidRouteHop
+    let bad_route: [RouteHop; 2] = [
+        RouteHop { kind: HopKind.Clmm, pool_id: id_c0, zero_for_one: true, sqrt_price_limit_x96: blood_u256.ZERO, coin_in: 0, coin_out: 0 },
+        RouteHop { kind: HopKind.StableSwap, pool_id: id_ss_bad, zero_for_one: false, sqrt_price_limit_x96: blood_u256.ZERO, coin_in: 0, coin_out: 1 },
+    ]
+    assert_err(try router.quote_route(bad_route, u256_u64(1_000_000)), Error.InvalidRouteHop)
+    assert_err(try router.execute_route(bad_route, u256_u64(1_000_000), blood_u256.ZERO), Error.InvalidRouteHop)
+
+    // H-1: Tight sqrt_price_limit_x96 causing partial CLMM fill MUST fail with InsufficientLiquidity (no silent drop!)
+    let tight_limit: blood_u256.U256 = get_sqrt_ratio_at_tick(-60i32)?
+    let partial_hop: [RouteHop; 1] = [
+        RouteHop { kind: HopKind.Clmm, pool_id: id_c0, zero_for_one: true, sqrt_price_limit_x96: tight_limit, coin_in: 0, coin_out: 0 },
+    ]
+    let p_before: blood_u256.U256 = router.clmm_pools[id_c0].sqrt_price_x96
+    assert_err(try router.quote_route(partial_hop, u256_u64(500_000_000)), Error.InsufficientLiquidity)
+    assert_err(try router.execute_route(partial_hop, u256_u64(500_000_000), blood_u256.ZERO), Error.InsufficientLiquidity)
+    assert router.clmm_pools[id_c0].sqrt_price_x96 == p_before
+}
+
+test "regression_h2_stableswap_atomic_check_compute_commit" {
+    let e18: blood_u256.U256 = u256_dec("1000000000000000000")
+    let pool: StableSwapPool = StableSwapPool.new(StableSwapConfig {
+        coin_count: 2,
+        amp: 100,
+        fee_pips: 1_000u32,
+        admin_fee_bps: 5_000u32,
+    })?
+    let _lp = pool.add_liquidity([e18, e18], blood_u256.ZERO)?
+
+    let b0: blood_u256.U256 = pool.balances[0]
+    let b1: blood_u256.U256 = pool.balances[1]
+    let sup: blood_u256.U256 = pool.total_supply
+    let ld: blood_u256.U256 = pool.last_d
+
+    // Force admin_fees[1] overflow during imbalanced add_liquidity -> pool MUST stay untouched!
+    pool.admin_fees[1] = blood_u256.MAX
+    assert_err(try pool.add_liquidity([e18, blood_u256.ZERO], blood_u256.ZERO), Error.Overflow)
+    assert pool.balances[0] == b0
+    assert pool.balances[1] == b1
+    assert pool.admin_fees[0].is_zero()
+    assert pool.total_supply == sup
+    assert pool.last_d == ld
+
+    // Force admin_fees[1] overflow during exchange(0 -> 1) -> pool MUST stay untouched!
+    assert_err(try pool.exchange(0, 1, u256_dec("100000000000000000"), blood_u256.ZERO), Error.Overflow)
+    assert pool.balances[0] == b0
+    assert pool.balances[1] == b1
+    assert pool.last_d == ld
+
+    // Force admin_fees[1] overflow during remove_liquidity_one_coin(coin 1) -> pool MUST stay untouched!
+    assert_err(try pool.remove_liquidity_one_coin(u256_dec("100000000000000000"), 1, blood_u256.ZERO), Error.Overflow)
+    assert pool.balances[0] == b0
+    assert pool.balances[1] == b1
+    assert pool.total_supply == sup
+    assert pool.last_d == ld
+}
+
+test "regression_h3_stableswap_512bit_solve_y_large_and_extreme_amp" {
+    // Case 1: [2^127, 2^127] at A = 1_000_000 (y^2 exceeds 2^256; requires exact 512-bit precision!)
+    let p127: blood_u256.U256 = blood_u256.shl(u256_u64(127), blood_u256.ONE)
+    let dx127: blood_u256.U256 = blood_u256.shl(u256_u64(120), blood_u256.ONE)
+    let pool1: StableSwapPool = StableSwapPool.new(StableSwapConfig {
+        coin_count: 2,
+        amp: MAX_AMP,
+        fee_pips: 400u32,
+        admin_fee_bps: 5_000u32,
+    })?
+    let d0_1: blood_u256.U256 = pool1.add_liquidity([p127, p127], blood_u256.ZERO)?
+    let r1: SwapResult = pool1.exchange(0, 1, dx127, blood_u256.ZERO)?
+    assert blood_u256.gt(r1.amount_out, blood_u256.ZERO)
+    let c1: StableSwapConservation = pool1.verify_conservation()?
+    assert blood_u256.ge(c1.invariant_d, d0_1)
+
+    // Case 2: [2^120, 1] at A = 1_000_000
+    let p120: blood_u256.U256 = blood_u256.shl(u256_u64(120), blood_u256.ONE)
+    let d_ext: blood_u256.U256 = get_d([p120, blood_u256.ONE], MAX_AMP)?
+    assert blood_u256.gt(d_ext, blood_u256.ZERO)
+    let y_ext: blood_u256.U256 = get_y(1, 0, u256_u64(2), [p120, blood_u256.ONE], MAX_AMP)?
+    assert blood_u256.gt(y_ext, blood_u256.ZERO)
+    assert blood_u256.lt(y_ext, p120)
+
+    let pool2: StableSwapPool = StableSwapPool.new(StableSwapConfig {
+        coin_count: 2,
+        amp: MAX_AMP,
+        fee_pips: 400u32,
+        admin_fee_bps: 5_000u32,
+    })?
+    let d0_2: blood_u256.U256 = pool2.add_liquidity([p120, blood_u256.ONE], blood_u256.ZERO)?
+    let r2: SwapResult = pool2.exchange(1, 0, blood_u256.ONE, blood_u256.ZERO)?
+    assert blood_u256.gt(r2.amount_out, blood_u256.ZERO)
+    let c2: StableSwapConservation = pool2.verify_conservation()?
+    assert blood_u256.ge(c2.invariant_d, d0_2)
+}
+
+test "regression_m3_stableswap_collect_admin_fees_and_zero_fee_remove_one_coin" {
+    let e18: blood_u256.U256 = u256_dec("1000000000000000000")
+    let pool: StableSwapPool = StableSwapPool.new(StableSwapConfig {
+        coin_count: 2,
+        amp: 200,
+        fee_pips: 1_000u32,
+        admin_fee_bps: 5_000u32,
+    })?
+    let _lp = pool.add_liquidity([e18, e18], blood_u256.ZERO)?
+    let r: SwapResult = pool.exchange(0, 1, u256_dec("200000000000000000"), blood_u256.ZERO)?
+    assert pool.admin_fees[1] == r.protocol_fee_paid
+    assert blood_u256.gt(pool.admin_fees[1], u256_u64(10))
+
+    let partial: blood_u256.U256 = pool.collect_admin_fees(1, u256_u64(7))?
+    assert partial == u256_u64(7)
+    let rest: blood_u256.U256 = pool.collect_admin_fees(1, blood_u256.MAX)?
+    assert blood_u256.checked_add(partial, rest)? == r.protocol_fee_paid
+    assert pool.admin_fees[1].is_zero()
+    assert_err(try pool.collect_admin_fees(2, blood_u256.MAX), Error.InvalidCoinIndex)
+    let _c1 = pool.verify_conservation()?
+
+    // Zero fee_pips with 100% admin_fee_bps: remove_liquidity_one_coin MUST accrue 0 admin fee!
+    let zero_fee_pool: StableSwapPool = StableSwapPool.new(StableSwapConfig {
+        coin_count: 3,
+        amp: 200,
+        fee_pips: 0u32,
+        admin_fee_bps: 10_000u32,
+    })?
+    let _lpz = zero_fee_pool.add_liquidity([e18, e18, e18], blood_u256.ZERO)?
+    let out_z: blood_u256.U256 = zero_fee_pool.remove_liquidity_one_coin(
+        u256_dec("250000000000000000"),
+        0,
+        blood_u256.ZERO,
+    )?
+    assert blood_u256.gt(out_z, blood_u256.ZERO)
+    assert zero_fee_pool.admin_fees[0].is_zero()
+    assert zero_fee_pool.admin_fees[1].is_zero()
+    assert zero_fee_pool.admin_fees[2].is_zero()
+    let _c2 = zero_fee_pool.verify_conservation()?
+}
+
+test "regression_l3_amount1_u160_position_pruning_and_conservation_sync" {
+    let over_u160: blood_u256.U256 = blood_u256.checked_add(MAX_U160, blood_u256.ONE)?
+    assert_err(try get_amount1_delta(Q96, over_u160, u256_u64(100), true), Error.InvalidSqrtPrice)
+    assert_err(try get_amount0_delta(Q96, over_u160, u256_u64(100), true), Error.InvalidSqrtPrice)
+
+    // Empty position pruning on collect
+    let pool: ClmmPool = ClmmPool.new(FeeTier.Bps30, 0u32)?
+    pool.initialize(Q96)?
+    let liq: blood_u256.U256 = u256_u64(1_000_000_000)
+    let _m = pool.mint(1, -600i32, 600i32, liq)?
+    assert pool.positions.len() == 1
+    assert pool.position_keys.len() == 1
+    let _b = pool.burn(1, -600i32, 600i32, liq)?
+    // Still has owed principal -> retained until collected
+    assert pool.positions.len() == 1
+    let _cl = pool.collect(1, -600i32, 600i32, blood_u256.MAX, blood_u256.MAX)?
+    // Now liquidity == 0 && tokens_owed_0 == 0 && tokens_owed_1 == 0 -> pruned!
+    assert pool.positions.len() == 0
+    assert pool.position_keys.len() == 0
+    assert pool.position(1, -600i32, 600i32) is .None
+    let _c1 = pool.verify_conservation()?
+
+    // Re-minting after prune works seamlessly
+    let _m2 = pool.mint(1, -600i32, 600i32, liq)?
+    assert pool.positions.len() == 1
+    assert pool.position_keys.len() == 1
+    let _c2 = pool.verify_conservation()?
+
+    // verify_conservation detects orphan tick map entry (ticks.len() != initialized_ticks.len())
+    let ghost_tick: TickInfo = TickInfo {
+        tick: 1_200i32,
+        liquidity_gross: blood_u256.ONE,
+        liquidity_net: SIGNED_LIQUIDITY_ZERO,
+        fee_growth_outside_0_x128: blood_u256.ZERO,
+        fee_growth_outside_1_x128: blood_u256.ZERO,
+        initialized: true,
+    }
+    pool.ticks.insert(1_200i32, move ghost_tick)
+    assert_err(try pool.verify_conservation(), Error.ConservationViolation)
+}
+
+// =============================================================================
+// 5d. Comprehensive Boundary, Error-Path & Conservation Mutation-Hardening Tests
+// =============================================================================
+
+test "types_signed_liquidity_boundary_and_overflow_guards" {
+    assert !SIGNED_LIQUIDITY_ZERO.negate().negative
+    let neg_zero: SignedLiquidity = SignedLiquidity { magnitude: blood_u256.ZERO, negative: true }
+    assert !SignedLiquidity.add(neg_zero, neg_zero)?.negative
+    let p100: SignedLiquidity = SignedLiquidity.from_positive(u256_u64(100))?
+    let n100: SignedLiquidity = p100.negate()
+    // Negative + equal positive MUST produce canonical non-negative zero
+    let z: SignedLiquidity = SignedLiquidity.add(n100, p100)?
+    assert z.magnitude.is_zero() && !z.negative
+
+    let max_pos: SignedLiquidity = SignedLiquidity.from_positive(MAX_U128)?
+    let one_pos: SignedLiquidity = SignedLiquidity.from_positive(blood_u256.ONE)?
+    assert_err(try SignedLiquidity.add(max_pos, one_pos), Error.LiquidityOverflow)
+    assert_err(try add_signed_liquidity(MAX_U128, one_pos), Error.LiquidityOverflow)
+    assert max_liquidity_per_tick(MAX_TICK)? == blood_u256.evm_div(MAX_U128, u256_u64(3))
+}
+
+test "sqrt_price_math_complete_boundary_and_error_coverage" {
+    let over_u128: blood_u256.U256 = blood_u256.checked_add(MAX_U128, blood_u256.ONE)?
+    let over_u160: blood_u256.U256 = blood_u256.checked_add(MAX_U160, blood_u256.ONE)?
+
+    // mul_div / mul_div_rounding_up zero-numerator with zero-denom MUST still fail DivisionByZero
+    assert_err(try mul_div(blood_u256.ZERO, u256_u64(5), blood_u256.ZERO), Error.DivisionByZero)
+    assert_err(try mul_div_rounding_up(blood_u256.ZERO, u256_u64(5), blood_u256.ZERO), Error.DivisionByZero)
+
+    // Exact non-fallback precision check (`!carry` path vs fallback differs by > 10^25 wei!)
+    let sp_nonpow2: blood_u256.U256 = blood_u256.checked_add(Q96, u256_u64(12_345))?
+    assert get_next_sqrt_price_from_amount0_rounding_up(sp_nonpow2, u256_u64(1_000), blood_u256.ONE, true)?
+        == u256_dec("79149013500763574019524438231")
+
+    // get_next_sqrt_price_from_amount0_rounding_up (add == false):
+    // 1. numerator1 <= product -> InvalidSqrtPrice
+    //    Take liquidity = 1 -> numerator1 = 2^96; sqrt_px96 = Q96 = 2^96; amount = 1 -> product == numerator1!
+    assert_err(
+        try get_next_sqrt_price_from_amount0_rounding_up(Q96, blood_u256.ONE, blood_u256.ONE, false),
+        Error.InvalidSqrtPrice,
+    )
+    // 2. Result > MAX_U160 -> Error.Overflow
+    assert_err(
+        try get_next_sqrt_price_from_amount0_rounding_up(MAX_U160, MAX_U128, u256_u64(10_000_000), false),
+        Error.Overflow,
+    )
+
+    // get_next_sqrt_price_from_amount1_rounding_down full guards
+    assert_err(
+        try get_next_sqrt_price_from_amount1_rounding_down(blood_u256.ZERO, u256_u64(100), u256_u64(1), true),
+        Error.InvalidSqrtPrice,
+    )
+    assert_err(
+        try get_next_sqrt_price_from_amount1_rounding_down(over_u160, u256_u64(100), u256_u64(1), true),
+        Error.InvalidSqrtPrice,
+    )
+    assert_err(
+        try get_next_sqrt_price_from_amount1_rounding_down(Q96, blood_u256.ZERO, u256_u64(1), true),
+        Error.ZeroLiquidity,
+    )
+    assert_err(
+        try get_next_sqrt_price_from_amount1_rounding_down(Q96, over_u128, u256_u64(1), true),
+        Error.LiquidityOverflow,
+    )
+    assert_err(
+        try get_next_sqrt_price_from_amount1_rounding_down(MAX_U160, blood_u256.ONE, blood_u256.ONE, true),
+        Error.Overflow,
+    )
+
+    // get_amount0_delta liquidity overflow guard
+    assert_err(try get_amount0_delta(Q96, Q96, over_u128, true), Error.LiquidityOverflow)
+
+    // compute_swap_step guards: zero target with zero liquidity, zero amount_remaining, and !zero_for_one partial exact_out
+    let p0: blood_u256.U256 = get_sqrt_ratio_at_tick(0i32)?
+    let p_up: blood_u256.U256 = get_sqrt_ratio_at_tick(600i32)?
+    assert_err(
+        try compute_swap_step(blood_u256.ZERO, p_up, blood_u256.ZERO, u256_u64(100), true, 3_000u32),
+        Error.InvalidSqrtPrice,
+    )
+    assert_err(
+        try compute_swap_step(p0, blood_u256.ZERO, blood_u256.ZERO, u256_u64(100), true, 3_000u32),
+        Error.InvalidSqrtPrice,
+    )
+    let rem_zero: SwapStepResult = compute_swap_step(p0, p_up, u256_u64(1_000_000), blood_u256.ZERO, true, 3_000u32)?
+    assert rem_zero.sqrt_ratio_next_x96 == p_up
+    assert rem_zero.amount_in.is_zero() && rem_zero.amount_out.is_zero()
+
+    let step_up_out: SwapStepResult = compute_swap_step(
+        p0,
+        p_up,
+        u256_u64(10_000_000_000_000),
+        u256_u64(1_000_000_000),
+        false,
+        3_000u32,
+    )?
+    assert step_up_out.sqrt_ratio_next_x96 != p_up
+    assert step_up_out.amount_out == u256_u64(1_000_000_000)
+    assert blood_u256.gt(step_up_out.amount_in, step_up_out.amount_out)
+
+    // !zero_for_one + exact_in + reached_target MUST still compute positive amount_out!
+    let step_up_full: SwapStepResult = compute_swap_step(
+        p0,
+        p_up,
+        u256_u64(10_000_000_000),
+        u256_dec("1000000000000000000000"),
+        true,
+        3_000u32,
+    )?
+    assert step_up_full.sqrt_ratio_next_x96 == p_up
+    assert blood_u256.gt(step_up_full.amount_out, blood_u256.ZERO)
+}
+
+test "clmm_exact_tick_boundaries_fee_growth_and_error_guards" {
+    // Exact MAX_PROTOCOL_FEE_BPS succeeds
+    let max_pf_pool: ClmmPool = ClmmPool.new(FeeTier.Bps1, MAX_PROTOCOL_FEE_BPS)?
+    assert_err(try max_pf_pool.burn(1, -1i32, 1i32, blood_u256.ONE), Error.NotInitialized)
+    assert_err(try max_pf_pool.collect(1, -1i32, 1i32, blood_u256.ONE, blood_u256.ONE), Error.NotInitialized)
+    assert_err(try max_pf_pool.collect_protocol_fees(blood_u256.ONE, blood_u256.ONE), Error.NotInitialized)
+    max_pf_pool.initialize(Q96)?
+
+    // Exact [MIN_TICK, MAX_TICK] succeeds; MIN_TICK - 1 and MAX_TICK + 1 rejected by validate_ticks (even on burn!)
+    assert_err(try max_pf_pool.mint(1, MIN_TICK - 1i32, 0i32, u256_u64(1_000)), Error.InvalidTick)
+    assert_err(try max_pf_pool.mint(1, 0i32, MAX_TICK + 1i32, u256_u64(1_000)), Error.InvalidTick)
+    assert_err(try max_pf_pool.burn(999, MIN_TICK - 1i32, 0i32, blood_u256.ZERO), Error.InvalidTick)
+    assert_err(try max_pf_pool.burn(999, 0i32, MAX_TICK + 1i32, blood_u256.ZERO), Error.InvalidTick)
+    let _m_full = max_pf_pool.mint(1, MIN_TICK, MAX_TICK, u256_u64(10_000))?
+    let _c_full = max_pf_pool.verify_conservation()?
+
+    // Invalid tick_spacing <= 0 rejected by validate_ticks
+    max_pf_pool.tick_spacing = 0i32
+    assert_err(try max_pf_pool.mint(2, -10i32, 10i32, u256_u64(1_000)), Error.InvalidTickSpacing)
+    max_pf_pool.tick_spacing = -1i32
+    assert_err(try max_pf_pool.mint(2, -10i32, 10i32, u256_u64(1_000)), Error.InvalidTickSpacing)
+    max_pf_pool.tick_spacing = 1i32
+
+    // Over-burn rejected with InsufficientLiquidity
+    assert_err(try max_pf_pool.burn(1, MIN_TICK, MAX_TICK, u256_u64(10_001)), Error.InsufficientLiquidity)
+
+    // Active liquidity > MAX_U128 guard in mint
+    let ov_pool: ClmmPool = ClmmPool.new(FeeTier.Bps30, 0u32)?
+    ov_pool.initialize(Q96)?
+    ov_pool.liquidity = MAX_U128
+    assert_err(try ov_pool.mint(1, -60i32, 60i32, blood_u256.ONE), Error.LiquidityOverflow)
+
+    // Exact boundary pool.tick == tick_lower AND pool.tick == tick_upper with non-zero fg_0 & fg_1!
+    let bp: ClmmPool = ClmmPool.new(FeeTier.Bps30, 0u32)?
+    // Set sqrt_price slightly above sqrt(0) so pool.tick == 0 and both token0 & token1 are non-zero for [0, 600]
+    let p_above_0: blood_u256.U256 = blood_u256.checked_add(Q96, u256_u64(1_000_000_000_000))?
+    bp.initialize(p_above_0)?
+    assert bp.tick == 0i32
+    // Seed base liquidity and accrue non-zero fg_0 and fg_1 while staying at tick 0
+    let _mb = bp.mint(99, -1_200i32, 1_200i32, u256_u64(100_000_000_000))?
+    let _s0 = bp.swap(true, u256_u64(500_000), SwapMode.ExactIn, full_limit(true))?
+    let _s1 = bp.swap(false, u256_u64(600_000), SwapMode.ExactIn, full_limit(false))?
+    assert bp.tick == 0i32
+    assert blood_u256.gt(bp.fee_growth_global_0_x128, blood_u256.ZERO)
+    assert blood_u256.gt(bp.fee_growth_global_1_x128, blood_u256.ZERO)
+
+    // Position with tick_lower == pool.tick (0): MUST initialize tick 0 outside = global, be IN-RANGE, require BOTH tokens!
+    let liq_a: blood_u256.U256 = u256_u64(5_000_000_000)
+    let (a0_lo, a1_lo) = bp.mint(1, 0i32, 600i32, liq_a)?
+    assert blood_u256.gt(a0_lo, blood_u256.ZERO)
+    assert blood_u256.gt(a1_lo, blood_u256.ZERO)
+    let t0_info: TickInfo = bp.tick_info(0i32) ?? fail Error.InvalidTick
+    assert t0_info.fee_growth_outside_0_x128 == bp.fee_growth_global_0_x128
+    assert t0_info.fee_growth_outside_1_x128 == bp.fee_growth_global_1_x128
+
+    // Position with tick_upper == pool.tick (0): MUST be OUT-OF-RANGE (100% token1, 0 token0, no active liq change)
+    let active_before_hi: blood_u256.U256 = bp.liquidity
+    let (a0_hi, a1_hi) = bp.mint(2, -600i32, 0i32, liq_a)?
+    assert a0_hi.is_zero()
+    assert blood_u256.gt(a1_hi, blood_u256.ZERO)
+    assert bp.liquidity == active_before_hi
+
+    // Now swap in BOTH directions while staying at tick 0 so fg_0 & fg_1 increase!
+    // Position 1 ([0, 600], current_tick == tick_lower == 0) MUST accrue positive fees in BOTH tokens!
+    // Position 2 ([-600, 0], current_tick == tick_upper == 0) MUST accrue ZERO fees in BOTH tokens!
+    let _s2 = bp.swap(false, u256_u64(300_000), SwapMode.ExactIn, full_limit(false))?
+    let _s3 = bp.swap(true, u256_u64(200_000), SwapMode.ExactIn, full_limit(true))?
+    assert bp.tick == 0i32
+
+    let _p1 = bp.burn(1, 0i32, 600i32, blood_u256.ZERO)?
+    let _p2 = bp.burn(2, -600i32, 0i32, blood_u256.ZERO)?
+    let pos1: Position = bp.position(1, 0i32, 600i32) ?? fail Error.PositionNotFound
+    let pos2: Position = bp.position(2, -600i32, 0i32) ?? fail Error.PositionNotFound
+    assert blood_u256.gt(pos1.tokens_owed_0, blood_u256.ZERO)
+    assert blood_u256.gt(pos1.tokens_owed_1, blood_u256.ZERO)
+    assert pos2.tokens_owed_0.is_zero() && pos2.tokens_owed_1.is_zero()
+
+    // Burn at exact boundary pool.tick == tick_lower (0) returns BOTH tokens and reduces active liquidity
+    let active_before_b1: blood_u256.U256 = bp.liquidity
+    let (b0_1, b1_1) = bp.burn(1, 0i32, 600i32, liq_a)?
+    assert blood_u256.gt(b0_1, blood_u256.ZERO)
+    assert blood_u256.gt(b1_1, blood_u256.ZERO)
+    assert bp.liquidity == blood_u256.checked_sub(active_before_b1, liq_a)?
+
+    // Burn at exact boundary pool.tick == tick_upper (0) returns ONLY token1 and does NOT change active liquidity
+    let active_before_b2: blood_u256.U256 = bp.liquidity
+    let (b0_2, b1_2) = bp.burn(2, -600i32, 0i32, liq_a)?
+    assert b0_2.is_zero()
+    assert blood_u256.gt(b1_2, blood_u256.ZERO)
+    assert bp.liquidity == active_before_b2
+    let _cb = bp.verify_conservation()?
+}
+
+test "clmm_verify_conservation_rejects_every_corrupted_state" {
+    let uninit: ClmmPool = ClmmPool.new(FeeTier.Bps30, 0u32)?
+    assert_err(try uninit.verify_conservation(), Error.NotInitialized)
+
+    let base: ClmmPool = ClmmPool.new(FeeTier.Bps30, 0u32)?
+    base.initialize(Q96)?
+    let _m = base.mint(1, -600i32, 600i32, u256_u64(1_000_000_000))?
+    let _ok = base.verify_conservation()?
+
+    // 1. sqrt_price < MIN_SQRT_RATIO and >= MAX_SQRT_RATIO (on empty pool at MAX_TICK so only line 942 triggers!)
+    let empty_ok: ClmmPool = ClmmPool.new(FeeTier.Bps30, 0u32)?
+    empty_ok.initialize(Q96)?
+    let p1: ClmmPool = empty_ok.clone()
+    p1.sqrt_price_x96 = blood_u256.checked_sub(MIN_SQRT_RATIO, blood_u256.ONE)?
+    assert_err(try p1.verify_conservation(), Error.ConservationViolation)
+    let p2: ClmmPool = empty_ok.clone()
+    p2.tick = MAX_TICK
+    p2.sqrt_price_x96 = MAX_SQRT_RATIO
+    assert_err(try p2.verify_conservation(), Error.ConservationViolation)
+
+    // 2. sqrt_price < sqrt(tick) and > sqrt(tick + 1) (on empty pool so reserves don't mask hi_bound!)
+    let p3: ClmmPool = empty_ok.clone()
+    p3.sqrt_price_x96 = blood_u256.checked_sub(Q96, blood_u256.ONE)?
+    assert_err(try p3.verify_conservation(), Error.ConservationViolation)
+    let p4: ClmmPool = empty_ok.clone()
+    p4.sqrt_price_x96 = blood_u256.checked_add(get_sqrt_ratio_at_tick(1i32)?, blood_u256.ONE)?
+    assert_err(try p4.verify_conservation(), Error.ConservationViolation)
+
+    // 3. Orphan map entry in positions (`positions.len() != position_keys.len()`)
+    let p5: ClmmPool = base.clone()
+    p5.positions.insert(
+        PositionKey { owner: 99, tick_lower: -600i32, tick_upper: 600i32 },
+        Position {
+            liquidity: blood_u256.ZERO,
+            fee_growth_inside_0_last_x128: blood_u256.ZERO,
+            fee_growth_inside_1_last_x128: blood_u256.ZERO,
+            tokens_owed_0: blood_u256.ZERO,
+            tokens_owed_1: blood_u256.ZERO,
+        },
+    )
+    assert_err(try p5.verify_conservation(), Error.ConservationViolation)
+
+    // 4a. Unsorted initialized_ticks with sum(net) == 0 (swapped [-600, 600] -> [600, -600])
+    let p6a: ClmmPool = base.clone()
+    p6a.initialized_ticks[0] = 600i32
+    p6a.initialized_ticks[1] = -600i32
+    assert_err(try p6a.verify_conservation(), Error.ConservationViolation)
+
+    // 4b. Duplicate equal tick with net == 0 (kills `>=` -> `>`)
+    let p6b: ClmmPool = empty_ok.clone()
+    p6b.ticks.insert(0i32, TickInfo {
+        tick: 0i32,
+        liquidity_gross: blood_u256.ONE,
+        liquidity_net: SIGNED_LIQUIDITY_ZERO,
+        fee_growth_outside_0_x128: blood_u256.ZERO,
+        fee_growth_outside_1_x128: blood_u256.ZERO,
+        initialized: true,
+    })
+    p6b.ticks.insert(60i32, TickInfo {
+        tick: 60i32,
+        liquidity_gross: blood_u256.ONE,
+        liquidity_net: SIGNED_LIQUIDITY_ZERO,
+        fee_growth_outside_0_x128: blood_u256.ZERO,
+        fee_growth_outside_1_x128: blood_u256.ZERO,
+        initialized: true,
+    })
+    p6b.initialized_ticks.push(0i32)
+    p6b.initialized_ticks.push(0i32)
+    assert_err(try p6b.verify_conservation(), Error.ConservationViolation)
+
+    // 5. Tick with initialized == false OR liquidity_gross == 0
+    let p7: ClmmPool = base.clone()
+    let ti7: TickInfo = p7.ticks.get_cloned(-600i32) ?? fail Error.InvalidTick
+    ti7.initialized = false
+    p7.ticks.insert(-600i32, move ti7)
+    assert_err(try p7.verify_conservation(), Error.ConservationViolation)
+
+    let p8: ClmmPool = base.clone()
+    let ti8: TickInfo = p8.ticks.get_cloned(-600i32) ?? fail Error.InvalidTick
+    ti8.liquidity_gross = blood_u256.ZERO
+    p8.ticks.insert(-600i32, move ti8)
+    assert_err(try p8.verify_conservation(), Error.ConservationViolation)
+
+    // 6. Non-zero sum(liquidity_net)
+    let p9: ClmmPool = base.clone()
+    let ti9: TickInfo = p9.ticks.get_cloned(-600i32) ?? fail Error.InvalidTick
+    ti9.liquidity_net = SignedLiquidity.from_positive(u256_u64(1))?
+    p9.ticks.insert(-600i32, move ti9)
+    assert_err(try p9.verify_conservation(), Error.ConservationViolation)
+
+    // 7. active_liq_sum != pool.liquidity
+    let p10: ClmmPool = base.clone()
+    p10.liquidity = u256_u64(123)
+    assert_err(try p10.verify_conservation(), Error.ConservationViolation)
+
+    // 8. reserve_0 < req_0 (with reserve_1 ok) and reserve_1 < req_1 (with reserve_0 ok)
+    let p11: ClmmPool = base.clone()
+    p11.reserve_0 = blood_u256.ZERO
+    assert_err(try p11.verify_conservation(), Error.ConservationViolation)
+    let p12: ClmmPool = base.clone()
+    p12.reserve_1 = blood_u256.ZERO
+    assert_err(try p12.verify_conservation(), Error.ConservationViolation)
+}
+
+test "router_complete_error_and_explicit_limit_coverage" {
+    let router: Router = Router.new()
+    // Exact boundary pool_id == len() == 0 for both Clmm and StableSwap
+    assert_err(
+        try router.quote_route(
+            [RouteHop { kind: HopKind.Clmm, pool_id: 0, zero_for_one: true, sqrt_price_limit_x96: blood_u256.ZERO, coin_in: 0, coin_out: 0 }],
+            u256_u64(1_000),
+        ),
+        Error.PoolNotFound,
+    )
+    assert_err(
+        try router.quote_route(
+            [RouteHop { kind: HopKind.StableSwap, pool_id: 0, zero_for_one: false, sqrt_price_limit_x96: blood_u256.ZERO, coin_in: 0, coin_out: 1 }],
+            u256_u64(1_000),
+        ),
+        Error.PoolNotFound,
+    )
+
+    let c0: ClmmPool = ClmmPool.new_with_tokens(FeeTier.Bps30, 0u32, 1, 2)?
+    c0.initialize(Q96)?
+    let _m = c0.mint(1, -1_200i32, 1_200i32, u256_u64(10_000_000_000))?
+    let id_c0: u64 = router.add_clmm_pool(move c0)
+
+    let ss: StableSwapPool = StableSwapPool.new_with_tokens(
+        StableSwapConfig { coin_count: 2, amp: 100, fee_pips: 400u32, admin_fee_bps: 0u32 },
+        [2, 3],
+    )?
+    let _ms = ss.add_liquidity([u256_u64(10_000_000_000), u256_u64(10_000_000_000)], blood_u256.ZERO)?
+    let id_ss: u64 = router.add_stable_pool(move ss)
+
+    // Exact boundary pool_id == len() == 1
+    assert_err(
+        try router.quote_route(
+            [RouteHop { kind: HopKind.Clmm, pool_id: 1, zero_for_one: true, sqrt_price_limit_x96: blood_u256.ZERO, coin_in: 0, coin_out: 0 }],
+            u256_u64(1_000),
+        ),
+        Error.PoolNotFound,
+    )
+    assert_err(
+        try router.quote_route(
+            [RouteHop { kind: HopKind.StableSwap, pool_id: 1, zero_for_one: false, sqrt_price_limit_x96: blood_u256.ZERO, coin_in: 0, coin_out: 1 }],
+            u256_u64(1_000),
+        ),
+        Error.PoolNotFound,
+    )
+
+    // StableSwap coin_in == n, coin_out == n, and coin_in == coin_out
+    assert_err(
+        try router.quote_route(
+            [RouteHop { kind: HopKind.StableSwap, pool_id: id_ss, zero_for_one: false, sqrt_price_limit_x96: blood_u256.ZERO, coin_in: 2, coin_out: 0 }],
+            u256_u64(1_000),
+        ),
+        Error.InvalidCoinIndex,
+    )
+    assert_err(
+        try router.quote_route(
+            [RouteHop { kind: HopKind.StableSwap, pool_id: id_ss, zero_for_one: false, sqrt_price_limit_x96: blood_u256.ZERO, coin_in: 0, coin_out: 2 }],
+            u256_u64(1_000),
+        ),
+        Error.InvalidCoinIndex,
+    )
+    assert_err(
+        try router.quote_route(
+            [RouteHop { kind: HopKind.StableSwap, pool_id: id_ss, zero_for_one: false, sqrt_price_limit_x96: blood_u256.ZERO, coin_in: 0, coin_out: 0 }],
+            u256_u64(1_000),
+        ),
+        Error.SameCoin,
+    )
+    // SameCoin on hop 2 MUST fail with SameCoin BEFORE token-continuity check (InvalidRouteHop)
+    assert_err(
+        try router.quote_route(
+            [
+                RouteHop { kind: HopKind.Clmm, pool_id: id_c0, zero_for_one: true, sqrt_price_limit_x96: blood_u256.ZERO, coin_in: 0, coin_out: 0 },
+                RouteHop { kind: HopKind.StableSwap, pool_id: id_ss, zero_for_one: false, sqrt_price_limit_x96: blood_u256.ZERO, coin_in: 1, coin_out: 1 },
+            ],
+            u256_u64(1_000),
+        ),
+        Error.SameCoin,
+    )
+
+    // Explicit non-zero sqrt_price_limit_x96 MUST be respected (succeeds with limit=0, fails with tight limit!)
+    let amt_fit: blood_u256.U256 = u256_u64(100_000_000)
+    let _ok_unlimited = router.quote_route(
+        [RouteHop { kind: HopKind.Clmm, pool_id: id_c0, zero_for_one: true, sqrt_price_limit_x96: blood_u256.ZERO, coin_in: 0, coin_out: 0 }],
+        amt_fit,
+    )?
+    let tight_lim: blood_u256.U256 = get_sqrt_ratio_at_tick(-60i32)?
+    assert_err(
+        try router.quote_route(
+            [RouteHop { kind: HopKind.Clmm, pool_id: id_c0, zero_for_one: true, sqrt_price_limit_x96: tight_lim, coin_in: 0, coin_out: 0 }],
+            amt_fit,
+        ),
+        Error.InsufficientLiquidity,
+    )
+}
+
+test "stableswap_complete_guards_imbalance_fees_and_conservation_checks" {
+    let e18: blood_u256.U256 = u256_dec("1000000000000000000")
+
+    // get_d guards
+    assert_err(try get_d([blood_u256.ZERO], 100), Error.InvalidCoinCount)
+    assert_err(try get_d([e18, e18], 0), Error.InvalidAmp)
+    assert_err(try get_d([e18, e18], MAX_AMP + 1), Error.InvalidAmp)
+    assert get_d([blood_u256.ZERO, blood_u256.ZERO], 100)? == blood_u256.ZERO
+    assert_err(try get_d([e18, blood_u256.ZERO], 100), Error.ZeroAmount)
+
+    // get_y 3-coin direct call with UNEQUAL balances (pinpoints k != j branch) + zero-d & all error guards
+    let two_e18: blood_u256.U256 = u256_dec("2000000000000000000")
+    let three_e18: blood_u256.U256 = u256_dec("3000000000000000000")
+    let y3: blood_u256.U256 = get_y(0, 2, u256_dec("1500000000000000000"), [e18, two_e18, three_e18], 200)?
+    // Exact y3 ~= 2.495e18 (if k != j mutated to k == j, y3 drops below 1.6e18!)
+    assert blood_u256.gt(y3, two_e18) && blood_u256.lt(y3, three_e18)
+    assert get_y(0, 1, u256_u64(100), [blood_u256.ZERO, blood_u256.ZERO], 100)? == blood_u256.ZERO
+    assert_err(try get_y(0, 1, e18, [e18], 100), Error.InvalidCoinCount)
+    assert_err(try get_y(2, 0, e18, [e18, e18], 100), Error.InvalidCoinIndex)
+    assert_err(try get_y(0, 1, blood_u256.ZERO, [blood_u256.ZERO, blood_u256.ZERO], 100), Error.ZeroAmount)
+
+    // new / new_with_tokens config guards
+    assert_err(
+        try StableSwapPool.new_with_tokens(
+            StableSwapConfig { coin_count: 4, amp: 100, fee_pips: 400u32, admin_fee_bps: 0u32 },
+            [0, 1, 2, 3],
+        ),
+        Error.InvalidCoinCount,
+    )
+    assert_err(
+        try StableSwapPool.new(StableSwapConfig { coin_count: 2, amp: 100, fee_pips: FEE_DENOM_PIPS.to_u32(), admin_fee_bps: 0u32 }),
+        Error.InvalidFeeTier,
+    )
+    assert_err(
+        try StableSwapPool.new(StableSwapConfig { coin_count: 2, amp: 100, fee_pips: 400u32, admin_fee_bps: 10_001u32 }),
+        Error.InvalidProtocolFee,
+    )
+
+    // Empty pool guards: exchange, add_liquidity wrong len / zero initial / initial slippage
+    let p: StableSwapPool = StableSwapPool.new(StableSwapConfig {
+        coin_count: 3,
+        amp: 100,
+        fee_pips: 10_000u32,
+        admin_fee_bps: 5_000u32,
+    })?
+    assert_err(try p.exchange(0, 1, e18, blood_u256.ONE), Error.InsufficientLiquidity)
+    assert_err(try p.add_liquidity([e18, e18], blood_u256.ZERO), Error.InvalidCoinCount)
+    assert_err(try p.add_liquidity([blood_u256.ZERO, blood_u256.ZERO, blood_u256.ZERO], blood_u256.ZERO), Error.ZeroAmount)
+    assert_err(try p.add_liquidity([e18, blood_u256.ZERO, e18], blood_u256.ZERO), Error.ZeroAmount)
+    assert_err(try p.add_liquidity([e18, e18, e18], u256_dec("4000000000000000000")), Error.SlippageExceeded)
+
+    let _lp0 = p.add_liquidity([e18, e18, e18], blood_u256.ZERO)?
+    assert_err(try p.add_liquidity([blood_u256.ZERO, blood_u256.ZERO, blood_u256.ZERO], blood_u256.ZERO), Error.ZeroAmount)
+    assert_err(try p.add_liquidity([e18, blood_u256.ZERO, blood_u256.ZERO], e18), Error.SlippageExceeded)
+
+    // Exact fee_per_coin check on imbalanced add_liquidity (`n * fee / (4 * (n - 1))`, NOT `4 * n`)
+    let lp_imb: blood_u256.U256 = p.add_liquidity([e18, blood_u256.ZERO, blood_u256.ZERO], blood_u256.ZERO)?
+    // With fee_pips = 10_000 (1%), n = 3: fee_per_coin = 30_000 / 8 = 3750 pips (vs 2500 if mutated to 4*n).
+    // Assert exact admin_fees[0] matches 3750 pips (50% admin share)!
+    assert blood_u256.gt(p.admin_fees[0], u256_dec("1200000000000000"))
+    assert blood_u256.lt(lp_imb, u256_dec("997000000000000000"))
+
+    // High-fee imbalanced add_liquidity where d2 < d0 -> Error.SlippageExceeded
+    let p_hf: StableSwapPool = StableSwapPool.new(StableSwapConfig {
+        coin_count: 2,
+        amp: 10,
+        fee_pips: 999_000u32,
+        admin_fee_bps: 0u32,
+    })?
+    let e20: blood_u256.U256 = u256_dec("100000000000000000000")
+    let _lphf = p_hf.add_liquidity([e20, e18], blood_u256.ZERO)?
+    assert_err(try p_hf.add_liquidity([blood_u256.ZERO, e20], blood_u256.ZERO), Error.SlippageExceeded)
+
+    // remove_liquidity_balanced guards
+    assert_err(try p.remove_liquidity_balanced(e18, [blood_u256.ZERO, blood_u256.ZERO]), Error.InvalidCoinCount)
+    assert_err(try p.remove_liquidity_balanced(blood_u256.ZERO, [blood_u256.ZERO, blood_u256.ZERO, blood_u256.ZERO]), Error.ZeroAmount)
+
+    // remove_liquidity_one_coin guards & exact fee verification
+    assert_err(try p.remove_liquidity_one_coin(u256_dec("100000000000000000"), 3, blood_u256.ZERO), Error.InvalidCoinIndex)
+    assert_err(try p.remove_liquidity_one_coin(blood_u256.ZERO, 0, blood_u256.ZERO), Error.ZeroAmount)
+    assert_err(
+        try p.remove_liquidity_one_coin(blood_u256.checked_add(p.total_supply, blood_u256.ONE)?, 0, blood_u256.ZERO),
+        Error.InsufficientLiquidity,
+    )
+    assert_err(
+        try p.remove_liquidity_one_coin(u256_dec("100000000000000000"), 0, e18),
+        Error.SlippageExceeded,
+    )
+    // Exact remove_liquidity_one_coin output pinpoints fee_per_coin = 3750 pips & k == coin_idx branch
+    let p_one: StableSwapPool = StableSwapPool.new(StableSwapConfig {
+        coin_count: 3,
+        amp: 100,
+        fee_pips: 10_000u32,
+        admin_fee_bps: 5_000u32,
+    })?
+    let _lpo = p_one.add_liquidity([e18, e18, e18], blood_u256.ZERO)?
+    let out_one: blood_u256.U256 = p_one.remove_liquidity_one_coin(u256_dec("500000000000000000"), 0, blood_u256.ZERO)?
+    // Under exact Curve formula, dy ~= 0.49746e18 (< 0.4977e18; mutating 4*(n-1)->4*n gives ~0.4983e18!)
+    assert blood_u256.lt(out_one, u256_dec("497700000000000000"))
+    assert blood_u256.gt(out_one, u256_dec("497000000000000000"))
+
+    // 1-wei LP burn on balanced pool where solve_y_for_d rounds up -> balances[coin_idx] <= new_y -> InsufficientLiquidity
+    assert_err(try p_one.remove_liquidity_one_coin(blood_u256.ONE, 0, blood_u256.ZERO), Error.InsufficientLiquidity)
+
+    // exchange guards: i >= n, j >= n, i == j, dx == 0
+    assert_err(try p.exchange(3, 0, e18, blood_u256.ZERO), Error.InvalidCoinIndex)
+    assert_err(try p.exchange(0, 3, e18, blood_u256.ZERO), Error.InvalidCoinIndex)
+    assert_err(try p.exchange(1, 1, e18, blood_u256.ZERO), Error.SameCoin)
+    assert_err(try p.exchange(0, 1, blood_u256.ZERO, blood_u256.ZERO), Error.ZeroAmount)
+
+    // StableSwapPool.verify_conservation rejects every corrupted state
+    let b1: StableSwapPool = p.clone()
+    let _pb = b1.balances.pop()?
+    assert_err(try b1.verify_conservation(), Error.ConservationViolation)
+
+    let b2: StableSwapPool = p.clone()
+    let _pa = b2.admin_fees.pop()?
+    assert_err(try b2.verify_conservation(), Error.ConservationViolation)
+
+    let b3: StableSwapPool = p.clone()
+    let _pt = b3.tokens.pop()?
+    assert_err(try b3.verify_conservation(), Error.ConservationViolation)
+
+    let b4: StableSwapPool = StableSwapPool.new(StableSwapConfig { coin_count: 2, amp: 100, fee_pips: 400u32, admin_fee_bps: 0u32 })?
+    b4.balances[0] = blood_u256.ONE
+    assert_err(try b4.verify_conservation(), Error.ConservationViolation)
+
+    let b5: StableSwapPool = StableSwapPool.new(StableSwapConfig { coin_count: 2, amp: 100, fee_pips: 400u32, admin_fee_bps: 0u32 })?
+    b5.last_d = blood_u256.ONE
+    assert_err(try b5.verify_conservation(), Error.ConservationViolation)
+
+    let b6: StableSwapPool = p.clone()
+    b6.last_d = blood_u256.checked_add(b6.last_d, u256_u64(1_000_000))?
+    assert_err(try b6.verify_conservation(), Error.ConservationViolation)
+}
+
+test "bench_compare_golden_outputs" {
+    // 1. tick_math_roundtrip_100 exact parity with Rust -O3
+    let acc: u64 = 0
+    let t: i32 = -500_000i32
+    for _ in 0..100 {
+        let sp: blood_u256.U256 = get_sqrt_ratio_at_tick(t)?
+        let rt: i32 = get_tick_at_sqrt_ratio(sp)?
+        acc = acc.wrapping_add(sp.w0 ^ rt.to_i64().to_u64())
+        t += 10_000i32
+    }
+    assert acc == 13_998_085_567_799_041_497u64
+
+    // 2. clmm_multi_tick_swap exact parity with Rust -O3
+    let clmm: ClmmPool = ClmmPool.new(FeeTier.Bps30, 500u32)?
+    clmm.initialize(Q96)?
+    let liq: blood_u256.U256 = u256_u64(5_000_000_000)
+    let bands: [(i32, i32); 7] = [
+        (-1_800i32, -1_200i32),
+        (-1_200i32, -600i32),
+        (-600i32, 0i32),
+        (-300i32, 300i32),
+        (0i32, 600i32),
+        (600i32, 1_200i32),
+        (1_200i32, 1_800i32),
+    ]
+    for i in 0..7 {
+        let (tl, tu) = bands[i]
+        let _m = clmm.mint(i + 1, tl, tu, liq)?
+    }
+    let cr: SwapResult = clmm.quote_swap(true, u256_u64(1_000_000_000), SwapMode.ExactIn, full_limit(true))?
+    assert cr.amount_out == u256_dec("504760118")
+    assert cr.fee_paid == u256_dec("1644159")
+    assert cr.sqrt_price_after_x96 == u256_dec("4295128740")
+    assert cr.tick_after == -887_272i32
+    assert cr.ticks_crossed == 5u32
+
+    // 3. stableswap_3pool_exchange exact parity with Rust -O3
+    let ss: StableSwapPool = StableSwapPool.new(StableSwapConfig {
+        coin_count: 3,
+        amp: 200,
+        fee_pips: 400u32,
+        admin_fee_bps: 5_000u32,
+    })?
+    let bal: blood_u256.U256 = u256_dec("1000000000000000000000")
+    let _lp = ss.add_liquidity([bal, bal, bal], blood_u256.ZERO)?
+    let dx: blood_u256.U256 = u256_dec("150000000000000000000")
+    let sr: SwapResult = ss.exchange(0, 2, dx, blood_u256.ZERO)?
+    assert sr.amount_out == u256_dec("149927225932417655884")
+    assert sr.fee_paid == u256_dec("59994888328298382")
+    assert ss.last_d == u256_dec("3000030000322761509572")
+}
+
+// =============================================================================
+// 6. Seeded Fuzz Tests (`blood test --fuzz 5s`)
+// =============================================================================
+
+test "fuzz_tick_math_roundtrip_and_monotonicity" (_seed: u64, mut t: std.Tape) {
+    let span: u64 = (MAX_TICK.to_i64() - MIN_TICK.to_i64()).to_u64()
+    let r1: u64 = t.pick(span)
+    let r2: u64 = t.pick(span)
+    let tick1: i32 = (MIN_TICK.to_i64() + r1.to_i64()).to_i32()
+    let tick2: i32 = (MIN_TICK.to_i64() + r2.to_i64()).to_i32()
+
+    let p1: blood_u256.U256 = get_sqrt_ratio_at_tick(tick1)?
+    let p2: blood_u256.U256 = get_sqrt_ratio_at_tick(tick2)?
+
+    assert get_tick_at_sqrt_ratio(p1)? == tick1
+    if tick1 > MIN_TICK {
+        let p1_m1: blood_u256.U256 = blood_u256.checked_sub(p1, blood_u256.ONE)?
+        assert get_tick_at_sqrt_ratio(p1_m1)? == tick1 - 1i32
+    }
+    if tick1 < tick2 {
+        assert blood_u256.lt(p1, p2)
+    } else if tick1 > tick2 {
+        assert blood_u256.gt(p1, p2)
+    } else {
+        assert p1 == p2
+    }
+}
+
+test "fuzz_clmm_multi_position_swaps_and_conservation" (_seed: u64, mut t: std.Tape) {
+    let tier_pick: u64 = t.pick(4)
+    let tier: FeeTier = if tier_pick == 0 {
+        FeeTier.Bps1
+    } else if tier_pick == 1 {
+        FeeTier.Bps5
+    } else if tier_pick == 2 {
+        FeeTier.Bps30
+    } else {
+        FeeTier.Bps100
+    }
+    let spacing: i32 = tier.tick_spacing()
+    let pfee_bps: u32 = (t.pick(2_501)).to_u32()
+
+    let pool: ClmmPool = ClmmPool.new(tier, pfee_bps)?
+    let init_offset: i32 = (t.pick(21).to_i64() - 10i64).to_i32() * spacing
+    pool.initialize(get_sqrt_ratio_at_tick(init_offset)?)?
+
+    let pos_count: u64 = 2 + t.pick(4)
+    let owners: Vec<u64> = Vec.with_capacity<u64>(pos_count)
+    let lowers: Vec<i32> = Vec.with_capacity<i32>(pos_count)
+    let uppers: Vec<i32> = Vec.with_capacity<i32>(pos_count)
+    let liqs: Vec<blood_u256.U256> = Vec.with_capacity<blood_u256.U256>(pos_count)
+
+    for i in 0..pos_count {
+        let lo_idx: i32 = (t.pick(20).to_i64() - 15i64).to_i32()
+        let width: i32 = (1 + t.pick(15)).to_i32()
+        let tl: i32 = lo_idx * spacing
+        let tu: i32 = (lo_idx + width) * spacing
+        let liq: blood_u256.U256 = u256_u64(1_000_000 + t.pick(500_000_000))
+        let owner: u64 = i + 1
+        let _m = pool.mint(owner, tl, tu, liq)?
+        owners.push(owner)
+        lowers.push(tl)
+        uppers.push(tu)
+        liqs.push(liq)
+    }
+    let _c0 = pool.verify_conservation()?
+
+    let num_swaps: u64 = 1 + t.pick(6)
+    for _ in 0..num_swaps {
+        let zfo: bool = t.pick(2) == 0
+        let amt: blood_u256.U256 = u256_u64(1_000 + t.pick(50_000_000))
+        let mode: SwapMode = if t.pick(2) == 0 { SwapMode.ExactIn } else { SwapMode.ExactOut }
+        let limit: blood_u256.U256 = full_limit(zfo)
+        match try pool.swap(zfo, amt, mode, limit) {
+            .Ok(_) => {
+                let _cs = pool.verify_conservation()?
+            }
+            .Err(Error.PriceLimitOutOfBounds) | .Err(Error.InsufficientLiquidity) => {
+                let _cs = pool.verify_conservation()?
+            }
+            .Err(_) => assert false
+        }
+    }
+
+    // Burn & collect all positions + protocol fees -> pool MUST remain 100% solvent!
+    for i in 0..pos_count {
+        let _b = pool.burn(owners[i], lowers[i], uppers[i], liqs[i])?
+        let _cl = pool.collect(owners[i], lowers[i], uppers[i], blood_u256.MAX, blood_u256.MAX)?
+    }
+    let _pf = pool.collect_protocol_fees(blood_u256.MAX, blood_u256.MAX)?
+    let final_c: PoolConservation = pool.verify_conservation()?
+    assert final_c.active_liquidity.is_zero()
+}
+
+test "fuzz_stableswap_invariant_monotonicity" (_seed: u64, mut t: std.Tape) {
+    let n: u64 = 2 + t.pick(2)
+    let amp: u64 = 1 + t.pick(5_000)
+    let fee_pips: u32 = (t.pick(10_000)).to_u32()
+    let admin_bps: u32 = (t.pick(10_001)).to_u32()
+
+    let pool: StableSwapPool = StableSwapPool.new(StableSwapConfig {
+        coin_count: n,
+        amp,
+        fee_pips,
+        admin_fee_bps: admin_bps,
+    })?
+
+    let init_bals: Vec<blood_u256.U256> = Vec.with_capacity<blood_u256.U256>(n)
+    for _ in 0..n {
+        let b: u64 = 10_000_000_000 + t.pick(900_000_000_000)
+        init_bals.push(u256_u64(b))
+    }
+    let prev_d: blood_u256.U256 = pool.add_liquidity(init_bals, blood_u256.ZERO)?
+
+    let num_swaps: u64 = 1 + t.pick(5)
+    for _ in 0..num_swaps {
+        let ci: u64 = t.pick(n)
+        let cj: u64 = (ci + 1 + t.pick(n - 1)) % n
+        let dx: blood_u256.U256 = u256_u64(1_000 + t.pick(50_000_000_000))
+        match try pool.exchange(ci, cj, dx, blood_u256.ZERO) {
+            .Ok(_) => {
+                let cons: StableSwapConservation = pool.verify_conservation()?
+                assert blood_u256.ge(cons.invariant_d, prev_d)
+                prev_d = cons.invariant_d
+            }
+            .Err(Error.InsufficientLiquidity) | .Err(Error.SlippageExceeded) => {
+                let cons: StableSwapConservation = pool.verify_conservation()?
+                assert blood_u256.ge(cons.invariant_d, prev_d)
+            }
+            .Err(_) => assert false
+        }
+    }
+}

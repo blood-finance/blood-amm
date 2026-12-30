@@ -1,0 +1,1095 @@
+namespace blood_amm
+
+// Full Uniswap v3-style Concentrated Liquidity Market Maker (`ClmmPool`).
+// Zero floats, zero capabilities, exact Q64.96 price & Q128.128 fee-growth accounting,
+// sorted initialized-tick index for O(log N) tick search, and full solvency verification.
+
+/// Uniswap v3-style concentrated liquidity pool.
+pub struct ClmmPool {
+    pub fee_tier: FeeTier
+    pub tick_spacing: i32
+    pub max_liquidity_per_tick: blood_u256.U256
+    pub token_0: u64
+    pub token_1: u64
+    pub protocol_fee_bps: u32
+    pub sqrt_price_x96: blood_u256.U256
+    pub tick: i32
+    pub liquidity: blood_u256.U256
+    pub fee_growth_global_0_x128: blood_u256.U256
+    pub fee_growth_global_1_x128: blood_u256.U256
+    pub protocol_fees_0: blood_u256.U256
+    pub protocol_fees_1: blood_u256.U256
+    pub reserve_0: blood_u256.U256
+    pub reserve_1: blood_u256.U256
+    pub initialized: bool
+    pub ticks: Map<i32, TickInfo>
+    pub initialized_ticks: Vec<i32>
+    pub positions: Map<PositionKey, Position>
+    pub position_keys: Vec<PositionKey>
+}
+
+/// Creates a new uninitialized `ClmmPool` for `fee_tier` and `protocol_fee_bps` (`0..=2500`),
+/// with default token IDs `(0, 1)`.
+pub fn ClmmPool.new(fee_tier: FeeTier, protocol_fee_bps: u32) -> ClmmPool fails { Error } {
+    ClmmPool.new_with_tokens(fee_tier, protocol_fee_bps, 0, 1)?
+}
+
+/// Creates a new uninitialized `ClmmPool` for `fee_tier`, `protocol_fee_bps` (`0..=2500`),
+/// and explicit distinct token IDs `(token_0, token_1)` for multi-hop route validation.
+pub fn ClmmPool.new_with_tokens(
+    fee_tier: FeeTier,
+    protocol_fee_bps: u32,
+    token_0: u64,
+    token_1: u64,
+) -> ClmmPool fails { Error } {
+    if protocol_fee_bps > MAX_PROTOCOL_FEE_BPS {
+        fail Error.InvalidProtocolFee
+    }
+    if token_0 == token_1 {
+        fail Error.SameCoin
+    }
+    let spacing: i32 = fee_tier.tick_spacing()
+    let max_liq: blood_u256.U256 = max_liquidity_per_tick(spacing)?
+    ClmmPool {
+        fee_tier,
+        tick_spacing: spacing,
+        max_liquidity_per_tick: max_liq,
+        token_0,
+        token_1,
+        protocol_fee_bps,
+        sqrt_price_x96: blood_u256.ZERO,
+        tick: 0i32,
+        liquidity: blood_u256.ZERO,
+        fee_growth_global_0_x128: blood_u256.ZERO,
+        fee_growth_global_1_x128: blood_u256.ZERO,
+        protocol_fees_0: blood_u256.ZERO,
+        protocol_fees_1: blood_u256.ZERO,
+        reserve_0: blood_u256.ZERO,
+        reserve_1: blood_u256.ZERO,
+        initialized: false,
+        ticks: Map.new<i32, TickInfo>(),
+        initialized_ticks: Vec.new<i32>(),
+        positions: Map.new<PositionKey, Position>(),
+        position_keys: Vec.new<PositionKey>(),
+    }
+}
+
+/// Initializes an uninitialized `ClmmPool` at `sqrt_price_x96`.
+/// Fails with `Error.AlreadyInitialized` if already initialized or `Error.InvalidSqrtPrice` if out of bounds.
+pub fn ClmmPool.initialize(
+    mut pool: ClmmPool,
+    sqrt_price_x96: blood_u256.U256,
+) fails { Error } {
+    if pool.initialized {
+        fail Error.AlreadyInitialized
+    }
+    let initial_tick: i32 = get_tick_at_sqrt_ratio(sqrt_price_x96)?
+    pool.sqrt_price_x96 = sqrt_price_x96
+    pool.tick = initial_tick
+    pool.initialized = true
+}
+
+/// Returns the position state for `(owner, tick_lower, tick_upper)` if it exists.
+pub fn ClmmPool.position(
+    pool: ClmmPool,
+    owner: u64,
+    tick_lower: i32,
+    tick_upper: i32,
+) -> Option<Position> {
+    let key: PositionKey = PositionKey { owner, tick_lower, tick_upper }
+    pool.positions.get_cloned(key)
+}
+
+/// Returns the tick state for `tick` if initialized.
+pub fn ClmmPool.tick_info(pool: ClmmPool, tick: i32) -> Option<TickInfo> {
+    pool.ticks.get_cloned(tick)
+}
+
+/// Validates tick range bounds, ordering, and spacing alignment.
+priv fn validate_ticks(tick_lower: i32, tick_upper: i32, tick_spacing: i32) fails { Error } {
+    if tick_spacing <= 0i32 {
+        fail Error.InvalidTickSpacing
+    }
+    if tick_lower < MIN_TICK || tick_upper > MAX_TICK {
+        fail Error.InvalidTick
+    }
+    if tick_lower >= tick_upper {
+        fail Error.TickOrderInvalid
+    }
+    if (tick_lower % tick_spacing) != 0i32 || (tick_upper % tick_spacing) != 0i32 {
+        fail Error.TickNotAligned
+    }
+}
+
+/// Inserts `tick` into the sorted `initialized_ticks` vector if not already present.
+priv fn insert_sorted_tick(mut list: Vec<i32>, tick: i32) {
+    let lo: u64 = 0
+    let hi: u64 = list.len()
+    for _ in 0..64 {
+        if lo >= hi {
+            break
+        }
+        let mid: u64 = lo + ((hi - lo) / 2)
+        if list[mid] < tick {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    if lo < list.len() && list[lo] == tick {
+        return
+    }
+    list.push(tick)
+    let last: u64 = list.len() - 1
+    let shift_count: u64 = last - lo
+    for step in 0..shift_count {
+        let idx: u64 = last - step
+        list[idx] = list[idx - 1]
+    }
+    list[lo] = tick
+}
+
+/// Removes `tick` from the sorted `initialized_ticks` vector if present.
+priv fn remove_sorted_tick(mut list: Vec<i32>, tick: i32) {
+    let lo: u64 = 0
+    let hi: u64 = list.len()
+    for _ in 0..64 {
+        if lo >= hi {
+            break
+        }
+        let mid: u64 = lo + ((hi - lo) / 2)
+        if list[mid] < tick {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    if lo < list.len() && list[lo] == tick {
+        let _removed = list.remove(lo) ?? tick
+    }
+}
+
+/// Finds the next initialized tick in the swap direction:
+/// - `zero_for_one == true`: largest initialized tick `<= current_tick` (or `(MIN_TICK, false)`).
+/// - `zero_for_one == false`: smallest initialized tick `> current_tick` (or `(MAX_TICK, false)`).
+priv fn next_initialized_tick(list: [i32], current_tick: i32, zero_for_one: bool) -> (i32, bool) {
+    let n: u64 = list.len()
+    // Binary search for first index `lo` with `list[lo] > current_tick`.
+    let lo: u64 = 0
+    let hi: u64 = n
+    for _ in 0..64 {
+        if lo >= hi {
+            break
+        }
+        let mid: u64 = lo + ((hi - lo) / 2)
+        if list[mid] <= current_tick {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    if zero_for_one {
+        if lo == 0 {
+            return (MIN_TICK, false)
+        }
+        return (list[lo - 1], true)
+    }
+    if lo >= n {
+        return (MAX_TICK, false)
+    }
+    (list[lo], true)
+}
+
+/// Staged tick state transition computed immutably prior to atomic commit.
+priv struct TickUpdatePlan {
+    tick: i32
+    remove: bool
+    was_uninitialized: bool
+    info: TickInfo
+}
+
+/// Staged tick fee-growth update buffered during `swap` until all fallible checks succeed.
+priv struct CrossedTickUpdate {
+    tick: i32
+    fee_growth_outside_0_x128: blood_u256.U256
+    fee_growth_outside_1_x128: blood_u256.U256
+}
+
+/// Computes the next state of `tick` on liquidity addition (`add == true`) or removal
+/// (`add == false`) without mutating `pool`. Enforces `gross_after <= pool.max_liquidity_per_tick`.
+priv fn compute_tick_update(
+    pool: ClmmPool,
+    tick: i32,
+    liquidity_delta: blood_u256.U256,
+    add: bool,
+    upper: bool,
+) -> TickUpdatePlan fails { Error } {
+    let info: TickInfo = pool.ticks.get_cloned(tick) ?? TickInfo {
+        tick,
+        liquidity_gross: blood_u256.ZERO,
+        liquidity_net: SIGNED_LIQUIDITY_ZERO,
+        fee_growth_outside_0_x128: blood_u256.ZERO,
+        fee_growth_outside_1_x128: blood_u256.ZERO,
+        initialized: false,
+    }
+
+    let gross_before: blood_u256.U256 = info.liquidity_gross
+    let gross_after: blood_u256.U256 = if add {
+        let sum: blood_u256.U256 = blood_u256.checked_add(gross_before, liquidity_delta) catch {
+            _ => fail Error.LiquidityOverflow
+        }
+        if blood_u256.gt(sum, pool.max_liquidity_per_tick) {
+            fail Error.LiquidityOverflow
+        }
+        sum
+    } else {
+        blood_u256.checked_sub(gross_before, liquidity_delta) catch {
+            _ => fail Error.Underflow
+        }
+    }
+
+    let was_uninitialized: bool = gross_before.is_zero()
+    if was_uninitialized {
+        // First initialization: convention sets fee_growth_outside = global if tick <= pool.tick.
+        if tick <= pool.tick {
+            info.fee_growth_outside_0_x128 = pool.fee_growth_global_0_x128
+            info.fee_growth_outside_1_x128 = pool.fee_growth_global_1_x128
+        } else {
+            info.fee_growth_outside_0_x128 = blood_u256.ZERO
+            info.fee_growth_outside_1_x128 = blood_u256.ZERO
+        }
+        info.initialized = true
+    }
+
+    info.liquidity_gross = gross_after
+
+    // Lower tick adds +delta on mint / -delta on burn; upper tick adds -delta on mint / +delta on burn.
+    let net_is_neg: bool = if upper { add } else { !add }
+    let delta_signed: SignedLiquidity = SignedLiquidity {
+        magnitude: liquidity_delta,
+        negative: net_is_neg,
+    }
+    info.liquidity_net = SignedLiquidity.add(info.liquidity_net, delta_signed)?
+
+    let remove: bool = gross_after.is_zero()
+    TickUpdatePlan {
+        tick,
+        remove,
+        was_uninitialized,
+        info: move info,
+    }
+}
+
+/// Infallibly commits a previously validated `TickUpdatePlan` into `pool`.
+priv fn apply_tick_update(mut pool: ClmmPool, move plan: TickUpdatePlan) {
+    if plan.remove {
+        let _old = pool.ticks.remove(plan.tick)
+        remove_sorted_tick(mut pool.initialized_ticks, plan.tick)
+    } else {
+        if plan.was_uninitialized {
+            insert_sorted_tick(mut pool.initialized_ticks, plan.tick)
+        }
+        pool.ticks.insert(plan.tick, move plan.info)
+    }
+}
+
+/// Removes `key` from `pool.positions` and `pool.position_keys` if completely empty,
+/// otherwise writes `pos` back into `pool.positions`.
+priv fn commit_or_prune_position(mut pool: ClmmPool, key: PositionKey, move pos: Position) {
+    if pos.liquidity.is_zero() && pos.tokens_owed_0.is_zero() && pos.tokens_owed_1.is_zero() {
+        let _old = pool.positions.remove(key)
+        for i in 0..pool.position_keys.len() {
+            if pool.position_keys[i] == key {
+                let _removed = pool.position_keys.remove(i) ?? key
+                return
+            }
+        }
+        return
+    }
+    pool.positions.insert(key, move pos)
+}
+
+/// Computes exact `(fee_growth_inside_0_x128, fee_growth_inside_1_x128)` from explicit tick snapshots.
+priv fn fee_growth_inside_from_ticks(
+    current_tick: i32,
+    fg_global_0: blood_u256.U256,
+    fg_global_1: blood_u256.U256,
+    tick_lower: i32,
+    lower: TickInfo,
+    tick_upper: i32,
+    upper: TickInfo,
+) -> (blood_u256.U256, blood_u256.U256) {
+    let fee_below_0: blood_u256.U256 = if current_tick >= tick_lower {
+        lower.fee_growth_outside_0_x128
+    } else {
+        blood_u256.wrapping_sub(fg_global_0, lower.fee_growth_outside_0_x128)
+    }
+    let fee_below_1: blood_u256.U256 = if current_tick >= tick_lower {
+        lower.fee_growth_outside_1_x128
+    } else {
+        blood_u256.wrapping_sub(fg_global_1, lower.fee_growth_outside_1_x128)
+    }
+
+    let fee_above_0: blood_u256.U256 = if current_tick < tick_upper {
+        upper.fee_growth_outside_0_x128
+    } else {
+        blood_u256.wrapping_sub(fg_global_0, upper.fee_growth_outside_0_x128)
+    }
+    let fee_above_1: blood_u256.U256 = if current_tick < tick_upper {
+        upper.fee_growth_outside_1_x128
+    } else {
+        blood_u256.wrapping_sub(fg_global_1, upper.fee_growth_outside_1_x128)
+    }
+
+    let inside_0: blood_u256.U256 = blood_u256.wrapping_sub(
+        blood_u256.wrapping_sub(fg_global_0, fee_below_0),
+        fee_above_0,
+    )
+    let inside_1: blood_u256.U256 = blood_u256.wrapping_sub(
+        blood_u256.wrapping_sub(fg_global_1, fee_below_1),
+        fee_above_1,
+    )
+    (inside_0, inside_1)
+}
+
+/// Computes exact `(fee_growth_inside_0_x128, fee_growth_inside_1_x128)` for `[tick_lower, tick_upper)`.
+priv fn fee_growth_inside(
+    pool: ClmmPool,
+    tick_lower: i32,
+    tick_upper: i32,
+) -> (blood_u256.U256, blood_u256.U256) {
+    let lower: TickInfo = pool.ticks.get_cloned(tick_lower) ?? TickInfo {
+        tick: tick_lower,
+        liquidity_gross: blood_u256.ZERO,
+        liquidity_net: SIGNED_LIQUIDITY_ZERO,
+        fee_growth_outside_0_x128: blood_u256.ZERO,
+        fee_growth_outside_1_x128: blood_u256.ZERO,
+        initialized: false,
+    }
+    let upper: TickInfo = pool.ticks.get_cloned(tick_upper) ?? TickInfo {
+        tick: tick_upper,
+        liquidity_gross: blood_u256.ZERO,
+        liquidity_net: SIGNED_LIQUIDITY_ZERO,
+        fee_growth_outside_0_x128: blood_u256.ZERO,
+        fee_growth_outside_1_x128: blood_u256.ZERO,
+        initialized: false,
+    }
+    fee_growth_inside_from_ticks(
+        pool.tick,
+        pool.fee_growth_global_0_x128,
+        pool.fee_growth_global_1_x128,
+        tick_lower,
+        lower,
+        tick_upper,
+        upper,
+    )
+}
+
+/// Adds `liquidity_delta` to `(owner, tick_lower, tick_upper)` and returns the required `(amount0, amount1)`.
+/// Strictly atomic (check-compute-commit): no pool state is mutated if any validation or checked arithmetic fails.
+pub fn ClmmPool.mint(
+    mut pool: ClmmPool,
+    owner: u64,
+    tick_lower: i32,
+    tick_upper: i32,
+    liquidity_delta: blood_u256.U256,
+) -> (blood_u256.U256, blood_u256.U256) fails { Error } {
+    if !pool.initialized {
+        fail Error.NotInitialized
+    }
+    if liquidity_delta.is_zero() {
+        fail Error.ZeroLiquidity
+    }
+    validate_ticks(tick_lower, tick_upper, pool.tick_spacing)?
+
+    let key: PositionKey = PositionKey { owner, tick_lower, tick_upper }
+    let existing: Option<Position> = pool.positions.get_cloned(key)
+    let is_new_pos: bool = existing is .None
+    let pos: Position = existing ?? Position {
+        liquidity: blood_u256.ZERO,
+        fee_growth_inside_0_last_x128: blood_u256.ZERO,
+        fee_growth_inside_1_last_x128: blood_u256.ZERO,
+        tokens_owed_0: blood_u256.ZERO,
+        tokens_owed_1: blood_u256.ZERO,
+    }
+
+    let new_pos_liq: blood_u256.U256 = blood_u256.checked_add(pos.liquidity, liquidity_delta) catch {
+        _ => fail Error.LiquidityOverflow
+    }
+
+    let next_liquidity: blood_u256.U256 = if pool.tick >= tick_lower && pool.tick < tick_upper {
+        let new_active: blood_u256.U256 = blood_u256.checked_add(pool.liquidity, liquidity_delta) catch {
+            _ => fail Error.LiquidityOverflow
+        }
+        if blood_u256.gt(new_active, MAX_U128) {
+            fail Error.LiquidityOverflow
+        }
+        new_active
+    } else {
+        pool.liquidity
+    }
+
+    let sqrt_lower: blood_u256.U256 = get_sqrt_ratio_at_tick(tick_lower)?
+    let sqrt_upper: blood_u256.U256 = get_sqrt_ratio_at_tick(tick_upper)?
+
+    // Compute required deposits (rounding UP favors pool solvency).
+    let amount_0: blood_u256.U256 = blood_u256.ZERO
+    let amount_1: blood_u256.U256 = blood_u256.ZERO
+    if pool.tick < tick_lower {
+        amount_0 = get_amount0_delta(sqrt_lower, sqrt_upper, liquidity_delta, true)?
+    } else if pool.tick < tick_upper {
+        amount_0 = get_amount0_delta(pool.sqrt_price_x96, sqrt_upper, liquidity_delta, true)?
+        amount_1 = get_amount1_delta(sqrt_lower, pool.sqrt_price_x96, liquidity_delta, true)?
+    } else {
+        amount_1 = get_amount1_delta(sqrt_lower, sqrt_upper, liquidity_delta, true)?
+    }
+
+    let next_res_0: blood_u256.U256 = blood_u256.checked_add(pool.reserve_0, amount_0) catch {
+        _ => fail Error.Overflow
+    }
+    let next_res_1: blood_u256.U256 = blood_u256.checked_add(pool.reserve_1, amount_1) catch {
+        _ => fail Error.Overflow
+    }
+
+    // Compute both tick transitions immutably before any mutation (`tick_lower < tick_upper`).
+    let lower_plan: TickUpdatePlan = compute_tick_update(pool, tick_lower, liquidity_delta, true, false)?
+    let upper_plan: TickUpdatePlan = compute_tick_update(pool, tick_upper, liquidity_delta, true, true)?
+
+    let (inside_0, inside_1) = fee_growth_inside_from_ticks(
+        pool.tick,
+        pool.fee_growth_global_0_x128,
+        pool.fee_growth_global_1_x128,
+        tick_lower,
+        lower_plan.info,
+        tick_upper,
+        upper_plan.info,
+    )
+
+    let next_owed_0: blood_u256.U256 = pos.tokens_owed_0
+    let next_owed_1: blood_u256.U256 = pos.tokens_owed_1
+    if !pos.liquidity.is_zero() {
+        let owed_0: blood_u256.U256 = mul_div(
+            blood_u256.wrapping_sub(inside_0, pos.fee_growth_inside_0_last_x128),
+            pos.liquidity,
+            Q128,
+        )?
+        let owed_1: blood_u256.U256 = mul_div(
+            blood_u256.wrapping_sub(inside_1, pos.fee_growth_inside_1_last_x128),
+            pos.liquidity,
+            Q128,
+        )?
+        next_owed_0 = blood_u256.checked_add(next_owed_0, owed_0) catch {
+            _ => fail Error.Overflow
+        }
+        next_owed_1 = blood_u256.checked_add(next_owed_1, owed_1) catch {
+            _ => fail Error.Overflow
+        }
+    }
+
+    let next_pos: Position = Position {
+        liquidity: new_pos_liq,
+        fee_growth_inside_0_last_x128: inside_0,
+        fee_growth_inside_1_last_x128: inside_1,
+        tokens_owed_0: next_owed_0,
+        tokens_owed_1: next_owed_1,
+    }
+
+    // Infallible commit block.
+    apply_tick_update(mut pool, move lower_plan)
+    apply_tick_update(mut pool, move upper_plan)
+    pool.positions.insert(key, move next_pos)
+    if is_new_pos {
+        pool.position_keys.push(key)
+    }
+    pool.liquidity = next_liquidity
+    pool.reserve_0 = next_res_0
+    pool.reserve_1 = next_res_1
+
+    (amount_0, amount_1)
+}
+
+/// Burns `liquidity_delta` (may be `0` to checkpoint accrued fees) from `(owner, tick_lower, tick_upper)`.
+/// Strictly atomic (check-compute-commit): credits burned principal + accrued fees to
+/// `position.tokens_owed_0/1` and prunes completely empty positions.
+pub fn ClmmPool.burn(
+    mut pool: ClmmPool,
+    owner: u64,
+    tick_lower: i32,
+    tick_upper: i32,
+    liquidity_delta: blood_u256.U256,
+) -> (blood_u256.U256, blood_u256.U256) fails { Error } {
+    if !pool.initialized {
+        fail Error.NotInitialized
+    }
+    validate_ticks(tick_lower, tick_upper, pool.tick_spacing)?
+
+    let key: PositionKey = PositionKey { owner, tick_lower, tick_upper }
+    let pos: Position = pool.positions.get_cloned(key) ?? fail Error.PositionNotFound
+    if blood_u256.gt(liquidity_delta, pos.liquidity) {
+        fail Error.InsufficientLiquidity
+    }
+
+    let (inside_0, inside_1) = fee_growth_inside(pool, tick_lower, tick_upper)
+
+    let fees_0: blood_u256.U256 = mul_div(
+        blood_u256.wrapping_sub(inside_0, pos.fee_growth_inside_0_last_x128),
+        pos.liquidity,
+        Q128,
+    )?
+    let fees_1: blood_u256.U256 = mul_div(
+        blood_u256.wrapping_sub(inside_1, pos.fee_growth_inside_1_last_x128),
+        pos.liquidity,
+        Q128,
+    )?
+
+    let amount_0: blood_u256.U256 = blood_u256.ZERO
+    let amount_1: blood_u256.U256 = blood_u256.ZERO
+    let next_liquidity: blood_u256.U256 = pool.liquidity
+    let lower_plan_opt: Option<TickUpdatePlan> = Option.None
+    let upper_plan_opt: Option<TickUpdatePlan> = Option.None
+
+    if !liquidity_delta.is_zero() {
+        let sqrt_lower: blood_u256.U256 = get_sqrt_ratio_at_tick(tick_lower)?
+        let sqrt_upper: blood_u256.U256 = get_sqrt_ratio_at_tick(tick_upper)?
+        if pool.tick < tick_lower {
+            amount_0 = get_amount0_delta(sqrt_lower, sqrt_upper, liquidity_delta, false)?
+        } else if pool.tick < tick_upper {
+            amount_0 = get_amount0_delta(pool.sqrt_price_x96, sqrt_upper, liquidity_delta, false)?
+            amount_1 = get_amount1_delta(sqrt_lower, pool.sqrt_price_x96, liquidity_delta, false)?
+            next_liquidity = blood_u256.checked_sub(pool.liquidity, liquidity_delta) catch {
+                _ => fail Error.Underflow
+            }
+        } else {
+            amount_1 = get_amount1_delta(sqrt_lower, sqrt_upper, liquidity_delta, false)?
+        }
+        let lp: TickUpdatePlan = compute_tick_update(pool, tick_lower, liquidity_delta, false, false)?
+        let up: TickUpdatePlan = compute_tick_update(pool, tick_upper, liquidity_delta, false, true)?
+        lower_plan_opt = Option.Some(move lp)
+        upper_plan_opt = Option.Some(move up)
+    }
+
+    let next_pos_liq: blood_u256.U256 = blood_u256.checked_sub(pos.liquidity, liquidity_delta) catch {
+        _ => fail Error.Underflow
+    }
+    let add_0: blood_u256.U256 = blood_u256.checked_add(fees_0, amount_0) catch {
+        _ => fail Error.Overflow
+    }
+    let add_1: blood_u256.U256 = blood_u256.checked_add(fees_1, amount_1) catch {
+        _ => fail Error.Overflow
+    }
+    let next_owed_0: blood_u256.U256 = blood_u256.checked_add(pos.tokens_owed_0, add_0) catch {
+        _ => fail Error.Overflow
+    }
+    let next_owed_1: blood_u256.U256 = blood_u256.checked_add(pos.tokens_owed_1, add_1) catch {
+        _ => fail Error.Overflow
+    }
+
+    let next_pos: Position = Position {
+        liquidity: next_pos_liq,
+        fee_growth_inside_0_last_x128: inside_0,
+        fee_growth_inside_1_last_x128: inside_1,
+        tokens_owed_0: next_owed_0,
+        tokens_owed_1: next_owed_1,
+    }
+
+    // Infallible commit block.
+    match move lower_plan_opt {
+        .Some(lp) => apply_tick_update(mut pool, move lp)
+        .None => {}
+    }
+    match move upper_plan_opt {
+        .Some(up) => apply_tick_update(mut pool, move up)
+        .None => {}
+    }
+    pool.liquidity = next_liquidity
+    commit_or_prune_position(mut pool, key, move next_pos)
+
+    (amount_0, amount_1)
+}
+
+/// Collects up to `(max_0, max_1)` owed tokens from `(owner, tick_lower, tick_upper)` and updates pool reserves.
+/// Prunes the position record when `liquidity == 0`, `tokens_owed_0 == 0`, and `tokens_owed_1 == 0`.
+pub fn ClmmPool.collect(
+    mut pool: ClmmPool,
+    owner: u64,
+    tick_lower: i32,
+    tick_upper: i32,
+    max_0: blood_u256.U256,
+    max_1: blood_u256.U256,
+) -> (blood_u256.U256, blood_u256.U256) fails { Error } {
+    if !pool.initialized {
+        fail Error.NotInitialized
+    }
+    let key: PositionKey = PositionKey { owner, tick_lower, tick_upper }
+    let pos: Position = pool.positions.get_cloned(key) ?? fail Error.PositionNotFound
+
+    let amt_0: blood_u256.U256 = if blood_u256.lt(max_0, pos.tokens_owed_0) { max_0 } else { pos.tokens_owed_0 }
+    let amt_1: blood_u256.U256 = if blood_u256.lt(max_1, pos.tokens_owed_1) { max_1 } else { pos.tokens_owed_1 }
+
+    let next_res_0: blood_u256.U256 = blood_u256.checked_sub(pool.reserve_0, amt_0) catch {
+        _ => fail Error.ConservationViolation
+    }
+    let next_res_1: blood_u256.U256 = blood_u256.checked_sub(pool.reserve_1, amt_1) catch {
+        _ => fail Error.ConservationViolation
+    }
+
+    let next_owed_0: blood_u256.U256 = blood_u256.checked_sub(pos.tokens_owed_0, amt_0) catch {
+        _ => fail Error.Underflow
+    }
+    let next_owed_1: blood_u256.U256 = blood_u256.checked_sub(pos.tokens_owed_1, amt_1) catch {
+        _ => fail Error.Underflow
+    }
+
+    let next_pos: Position = Position {
+        liquidity: pos.liquidity,
+        fee_growth_inside_0_last_x128: pos.fee_growth_inside_0_last_x128,
+        fee_growth_inside_1_last_x128: pos.fee_growth_inside_1_last_x128,
+        tokens_owed_0: next_owed_0,
+        tokens_owed_1: next_owed_1,
+    }
+
+    // Infallible commit block.
+    commit_or_prune_position(mut pool, key, move next_pos)
+    pool.reserve_0 = next_res_0
+    pool.reserve_1 = next_res_1
+
+    (amt_0, amt_1)
+}
+
+/// Collects accrued protocol fees up to `(max_0, max_1)` and updates pool reserves atomically.
+pub fn ClmmPool.collect_protocol_fees(
+    mut pool: ClmmPool,
+    max_0: blood_u256.U256,
+    max_1: blood_u256.U256,
+) -> (blood_u256.U256, blood_u256.U256) fails { Error } {
+    if !pool.initialized {
+        fail Error.NotInitialized
+    }
+    let amt_0: blood_u256.U256 = if blood_u256.lt(max_0, pool.protocol_fees_0) { max_0 } else { pool.protocol_fees_0 }
+    let amt_1: blood_u256.U256 = if blood_u256.lt(max_1, pool.protocol_fees_1) { max_1 } else { pool.protocol_fees_1 }
+
+    let next_res_0: blood_u256.U256 = blood_u256.checked_sub(pool.reserve_0, amt_0) catch {
+        _ => fail Error.ConservationViolation
+    }
+    let next_res_1: blood_u256.U256 = blood_u256.checked_sub(pool.reserve_1, amt_1) catch {
+        _ => fail Error.ConservationViolation
+    }
+    let next_pf_0: blood_u256.U256 = blood_u256.checked_sub(pool.protocol_fees_0, amt_0) catch {
+        _ => fail Error.Underflow
+    }
+    let next_pf_1: blood_u256.U256 = blood_u256.checked_sub(pool.protocol_fees_1, amt_1) catch {
+        _ => fail Error.Underflow
+    }
+
+    // Infallible commit block.
+    pool.reserve_0 = next_res_0
+    pool.reserve_1 = next_res_1
+    pool.protocol_fees_0 = next_pf_0
+    pool.protocol_fees_1 = next_pf_1
+    (amt_0, amt_1)
+}
+
+/// Executes an exact-input (`SwapMode.ExactIn`) or exact-output (`SwapMode.ExactOut`) swap across
+/// arbitrarily many initialized ticks up to `sqrt_price_limit_x96`.
+/// Strictly atomic: crossed tick fee-growth flips are buffered locally and committed only after
+/// every checked arithmetic step succeeds.
+pub fn ClmmPool.swap(
+    mut pool: ClmmPool,
+    zero_for_one: bool,
+    amount_specified: blood_u256.U256,
+    mode: SwapMode,
+    sqrt_price_limit_x96: blood_u256.U256,
+) -> SwapResult fails { Error } {
+    let exact_in: bool = mode == SwapMode.ExactIn
+    if !pool.initialized {
+        fail Error.NotInitialized
+    }
+    if amount_specified.is_zero() {
+        fail Error.ZeroAmount
+    }
+    if zero_for_one {
+        if blood_u256.le(sqrt_price_limit_x96, MIN_SQRT_RATIO) || blood_u256.ge(sqrt_price_limit_x96, pool.sqrt_price_x96) {
+            fail Error.PriceLimitOutOfBounds
+        }
+    } else {
+        if blood_u256.le(sqrt_price_limit_x96, pool.sqrt_price_x96) || blood_u256.ge(sqrt_price_limit_x96, MAX_SQRT_RATIO) {
+            fail Error.PriceLimitOutOfBounds
+        }
+    }
+
+    let fee_pips: u32 = pool.fee_tier.fee_pips()
+    let amount_remaining: blood_u256.U256 = amount_specified
+    let amount_in_total: blood_u256.U256 = blood_u256.ZERO
+    let amount_out_total: blood_u256.U256 = blood_u256.ZERO
+    let fee_total: blood_u256.U256 = blood_u256.ZERO
+    let protocol_fee_total: blood_u256.U256 = blood_u256.ZERO
+
+    let cur_sqrt_price: blood_u256.U256 = pool.sqrt_price_x96
+    let cur_tick: i32 = pool.tick
+    let cur_liquidity: blood_u256.U256 = pool.liquidity
+    let fg_0: blood_u256.U256 = pool.fee_growth_global_0_x128
+    let fg_1: blood_u256.U256 = pool.fee_growth_global_1_x128
+    let ticks_crossed: u32 = 0u32
+    let crossed_updates: Vec<CrossedTickUpdate> = Vec.new<CrossedTickUpdate>()
+
+    let max_steps: u64 = pool.initialized_ticks.len() + 4
+    for _ in 0..max_steps {
+        if amount_remaining.is_zero() || cur_sqrt_price == sqrt_price_limit_x96 {
+            break
+        }
+        let step_sqrt_start: blood_u256.U256 = cur_sqrt_price
+        let (tick_next, tick_initialized) = next_initialized_tick(
+            pool.initialized_ticks,
+            cur_tick,
+            zero_for_one,
+        )
+        let sqrt_next_tick: blood_u256.U256 = get_sqrt_ratio_at_tick(tick_next)?
+
+        let target_sqrt: blood_u256.U256 = if zero_for_one {
+            if blood_u256.lt(sqrt_next_tick, sqrt_price_limit_x96) {
+                sqrt_price_limit_x96
+            } else {
+                sqrt_next_tick
+            }
+        } else {
+            if blood_u256.gt(sqrt_next_tick, sqrt_price_limit_x96) {
+                sqrt_price_limit_x96
+            } else {
+                sqrt_next_tick
+            }
+        }
+
+        let step: SwapStepResult = if cur_liquidity.is_zero() {
+            SwapStepResult {
+                sqrt_ratio_next_x96: target_sqrt,
+                amount_in: blood_u256.ZERO,
+                amount_out: blood_u256.ZERO,
+                fee_amount: blood_u256.ZERO,
+            }
+        } else {
+            compute_swap_step(
+                cur_sqrt_price,
+                target_sqrt,
+                cur_liquidity,
+                amount_remaining,
+                exact_in,
+                fee_pips,
+            )?
+        }
+
+        cur_sqrt_price = step.sqrt_ratio_next_x96
+
+        let step_in_plus_fee: blood_u256.U256 = blood_u256.checked_add(step.amount_in, step.fee_amount) catch {
+            _ => fail Error.Overflow
+        }
+        amount_in_total = blood_u256.checked_add(amount_in_total, step_in_plus_fee) catch {
+            _ => fail Error.Overflow
+        }
+        amount_out_total = blood_u256.checked_add(amount_out_total, step.amount_out) catch {
+            _ => fail Error.Overflow
+        }
+        fee_total = blood_u256.checked_add(fee_total, step.fee_amount) catch {
+            _ => fail Error.Overflow
+        }
+
+        if exact_in {
+            amount_remaining = blood_u256.checked_sub(amount_remaining, step_in_plus_fee) catch {
+                _ => fail Error.Underflow
+            }
+        } else {
+            amount_remaining = blood_u256.checked_sub(amount_remaining, step.amount_out) catch {
+                _ => fail Error.Underflow
+            }
+        }
+
+        // Split swap fee into protocol fee and LP fee, then update Q128.128 fee growth global.
+        let lp_fee: blood_u256.U256 = step.fee_amount
+        if pool.protocol_fee_bps != 0u32 {
+            let pfee: blood_u256.U256 = mul_div(
+                step.fee_amount,
+                blood_u256.U256.from_u64(pool.protocol_fee_bps.to_u64()),
+                blood_u256.U256.from_u64(BPS_DENOM),
+            )?
+            protocol_fee_total = blood_u256.checked_add(protocol_fee_total, pfee) catch {
+                _ => fail Error.Overflow
+            }
+            lp_fee = blood_u256.checked_sub(step.fee_amount, pfee) catch {
+                _ => fail Error.Underflow
+            }
+        }
+
+        if !lp_fee.is_zero() {
+            let delta_fg: blood_u256.U256 = mul_div(lp_fee, Q128, cur_liquidity)?
+            if zero_for_one {
+                fg_0 = blood_u256.wrapping_add(fg_0, delta_fg)
+            } else {
+                fg_1 = blood_u256.wrapping_add(fg_1, delta_fg)
+            }
+        }
+
+        // Advance tick state and buffer crossed tick updates immutably if we reached `sqrt_next_tick`.
+        if cur_sqrt_price == sqrt_next_tick {
+            if tick_initialized {
+                let info: TickInfo = pool.ticks.get_cloned(tick_next) ?? fail Error.InvalidTick
+                let new_fg_0: blood_u256.U256 = blood_u256.wrapping_sub(
+                    fg_0,
+                    info.fee_growth_outside_0_x128,
+                )
+                let new_fg_1: blood_u256.U256 = blood_u256.wrapping_sub(
+                    fg_1,
+                    info.fee_growth_outside_1_x128,
+                )
+                let net: SignedLiquidity = info.liquidity_net
+                let delta_liq: SignedLiquidity = if zero_for_one { net.negate() } else { net }
+                cur_liquidity = add_signed_liquidity(cur_liquidity, delta_liq)?
+                crossed_updates.push(CrossedTickUpdate {
+                    tick: tick_next,
+                    fee_growth_outside_0_x128: new_fg_0,
+                    fee_growth_outside_1_x128: new_fg_1,
+                })
+                ticks_crossed += 1u32
+            }
+            cur_tick = if zero_for_one { tick_next - 1i32 } else { tick_next }
+        } else if cur_sqrt_price != step_sqrt_start {
+            cur_tick = get_tick_at_sqrt_ratio(cur_sqrt_price)?
+        }
+    }
+
+    // Pre-compute all fallible reserve and protocol-fee updates before committing ANY mutation.
+    let next_res_0: blood_u256.U256 = pool.reserve_0
+    let next_res_1: blood_u256.U256 = pool.reserve_1
+    let next_pf_0: blood_u256.U256 = pool.protocol_fees_0
+    let next_pf_1: blood_u256.U256 = pool.protocol_fees_1
+
+    if zero_for_one {
+        next_res_0 = blood_u256.checked_add(pool.reserve_0, amount_in_total) catch {
+            _ => fail Error.Overflow
+        }
+        next_res_1 = blood_u256.checked_sub(pool.reserve_1, amount_out_total) catch {
+            _ => fail Error.ConservationViolation
+        }
+        next_pf_0 = blood_u256.checked_add(pool.protocol_fees_0, protocol_fee_total) catch {
+            _ => fail Error.Overflow
+        }
+    } else {
+        next_res_1 = blood_u256.checked_add(pool.reserve_1, amount_in_total) catch {
+            _ => fail Error.Overflow
+        }
+        next_res_0 = blood_u256.checked_sub(pool.reserve_0, amount_out_total) catch {
+            _ => fail Error.ConservationViolation
+        }
+        next_pf_1 = blood_u256.checked_add(pool.protocol_fees_1, protocol_fee_total) catch {
+            _ => fail Error.Overflow
+        }
+    }
+
+    // Infallible atomic commit block.
+    for i in 0..crossed_updates.len() {
+        let upd: CrossedTickUpdate = crossed_updates[i]
+        match pool.ticks.get_cloned(upd.tick) {
+            .Some(info) => {
+                info.fee_growth_outside_0_x128 = upd.fee_growth_outside_0_x128
+                info.fee_growth_outside_1_x128 = upd.fee_growth_outside_1_x128
+                pool.ticks.insert(upd.tick, move info)
+            }
+            .None => {}
+        }
+    }
+
+    pool.reserve_0 = next_res_0
+    pool.reserve_1 = next_res_1
+    pool.protocol_fees_0 = next_pf_0
+    pool.protocol_fees_1 = next_pf_1
+    pool.sqrt_price_x96 = cur_sqrt_price
+    pool.tick = cur_tick
+    pool.liquidity = cur_liquidity
+    pool.fee_growth_global_0_x128 = fg_0
+    pool.fee_growth_global_1_x128 = fg_1
+
+    SwapResult {
+        amount_in: amount_in_total,
+        amount_out: amount_out_total,
+        fee_paid: fee_total,
+        protocol_fee_paid: protocol_fee_total,
+        sqrt_price_after_x96: cur_sqrt_price,
+        tick_after: cur_tick,
+        ticks_crossed,
+    }
+}
+
+/// Side-effect-free swap quote executed against a deep clone of `pool`.
+pub fn ClmmPool.quote_swap(
+    pool: ClmmPool,
+    zero_for_one: bool,
+    amount_specified: blood_u256.U256,
+    mode: SwapMode,
+    sqrt_price_limit_x96: blood_u256.U256,
+) -> SwapResult fails { Error } {
+    let sim: ClmmPool = pool.clone()
+    sim.swap(zero_for_one, amount_specified, mode, sqrt_price_limit_x96)?
+}
+
+/// Proves full pool solvency and accounting consistency:
+/// 1. `sqrt(tick) <= sqrt_price_x96 <= sqrt(tick + 1)` and `MIN_SQRT_RATIO <= sqrt_price_x96 < MAX_SQRT_RATIO`.
+/// 2. Sum of `liquidity_net` across all initialized ticks equals `0`.
+/// 3. Sum of active position liquidity (`tick_lower <= pool.tick < tick_upper`) equals `pool.liquidity`.
+/// 4. `reserve_0 >= sum(tokens_owed_0) + sum(uncollected_fees_0) + sum(principal_0) + protocol_fees_0`.
+/// 5. `reserve_1 >= sum(tokens_owed_1) + sum(uncollected_fees_1) + sum(principal_1) + protocol_fees_1`.
+pub fn ClmmPool.verify_conservation(pool: ClmmPool) -> PoolConservation fails { Error } {
+    if !pool.initialized {
+        fail Error.NotInitialized
+    }
+    if blood_u256.lt(pool.sqrt_price_x96, MIN_SQRT_RATIO) || blood_u256.ge(pool.sqrt_price_x96, MAX_SQRT_RATIO) {
+        fail Error.ConservationViolation
+    }
+    let lo_bound: blood_u256.U256 = get_sqrt_ratio_at_tick(pool.tick)?
+    if blood_u256.lt(pool.sqrt_price_x96, lo_bound) {
+        fail Error.ConservationViolation
+    }
+    if pool.tick < MAX_TICK {
+        let hi_bound: blood_u256.U256 = get_sqrt_ratio_at_tick(pool.tick + 1i32)?
+        if blood_u256.gt(pool.sqrt_price_x96, hi_bound) {
+            fail Error.ConservationViolation
+        }
+    }
+
+    // Verify tick map and sorted tick index are strictly synchronized, sorted, and sum(liquidity_net) == 0.
+    if pool.ticks.len() != pool.initialized_ticks.len() {
+        fail Error.ConservationViolation
+    }
+    if pool.positions.len() != pool.position_keys.len() {
+        fail Error.ConservationViolation
+    }
+    let net_sum: SignedLiquidity = SIGNED_LIQUIDITY_ZERO
+    for i in 0..pool.initialized_ticks.len() {
+        let t: i32 = pool.initialized_ticks[i]
+        if i > 0 && pool.initialized_ticks[i - 1] >= t {
+            fail Error.ConservationViolation
+        }
+        let info: TickInfo = pool.ticks.get_cloned(t) ?? fail Error.ConservationViolation
+        if !info.initialized || info.liquidity_gross.is_zero() {
+            fail Error.ConservationViolation
+        }
+        net_sum = SignedLiquidity.add(net_sum, info.liquidity_net)?
+    }
+    if !net_sum.magnitude.is_zero() {
+        fail Error.ConservationViolation
+    }
+
+    let total_owed_0: blood_u256.U256 = blood_u256.ZERO
+    let total_owed_1: blood_u256.U256 = blood_u256.ZERO
+    let total_uncollected_0: blood_u256.U256 = blood_u256.ZERO
+    let total_uncollected_1: blood_u256.U256 = blood_u256.ZERO
+    let total_principal_0: blood_u256.U256 = blood_u256.ZERO
+    let total_principal_1: blood_u256.U256 = blood_u256.ZERO
+    let active_liq_sum: blood_u256.U256 = blood_u256.ZERO
+
+    for i in 0..pool.position_keys.len() {
+        let key: PositionKey = pool.position_keys[i]
+        let pos: Position = pool.positions.get_cloned(key) ?? fail Error.ConservationViolation
+
+        total_owed_0 = blood_u256.checked_add(total_owed_0, pos.tokens_owed_0) catch {
+            _ => fail Error.Overflow
+        }
+        total_owed_1 = blood_u256.checked_add(total_owed_1, pos.tokens_owed_1) catch {
+            _ => fail Error.Overflow
+        }
+
+        if !pos.liquidity.is_zero() {
+            let (inside_0, inside_1) = fee_growth_inside(pool, key.tick_lower, key.tick_upper)
+            let uf_0: blood_u256.U256 = mul_div(
+                blood_u256.wrapping_sub(inside_0, pos.fee_growth_inside_0_last_x128),
+                pos.liquidity,
+                Q128,
+            )?
+            let uf_1: blood_u256.U256 = mul_div(
+                blood_u256.wrapping_sub(inside_1, pos.fee_growth_inside_1_last_x128),
+                pos.liquidity,
+                Q128,
+            )?
+            total_uncollected_0 = blood_u256.checked_add(total_uncollected_0, uf_0) catch {
+                _ => fail Error.Overflow
+            }
+            total_uncollected_1 = blood_u256.checked_add(total_uncollected_1, uf_1) catch {
+                _ => fail Error.Overflow
+            }
+
+            let sqrt_l: blood_u256.U256 = get_sqrt_ratio_at_tick(key.tick_lower)?
+            let sqrt_u: blood_u256.U256 = get_sqrt_ratio_at_tick(key.tick_upper)?
+            if pool.tick < key.tick_lower {
+                let p0: blood_u256.U256 = get_amount0_delta(sqrt_l, sqrt_u, pos.liquidity, false)?
+                total_principal_0 = blood_u256.checked_add(total_principal_0, p0) catch {
+                    _ => fail Error.Overflow
+                }
+            } else if pool.tick < key.tick_upper {
+                active_liq_sum = blood_u256.checked_add(active_liq_sum, pos.liquidity) catch {
+                    _ => fail Error.LiquidityOverflow
+                }
+                let p0: blood_u256.U256 = get_amount0_delta(pool.sqrt_price_x96, sqrt_u, pos.liquidity, false)?
+                let p1: blood_u256.U256 = get_amount1_delta(sqrt_l, pool.sqrt_price_x96, pos.liquidity, false)?
+                total_principal_0 = blood_u256.checked_add(total_principal_0, p0) catch {
+                    _ => fail Error.Overflow
+                }
+                total_principal_1 = blood_u256.checked_add(total_principal_1, p1) catch {
+                    _ => fail Error.Overflow
+                }
+            } else {
+                let p1: blood_u256.U256 = get_amount1_delta(sqrt_l, sqrt_u, pos.liquidity, false)?
+                total_principal_1 = blood_u256.checked_add(total_principal_1, p1) catch {
+                    _ => fail Error.Overflow
+                }
+            }
+        }
+    }
+
+    if active_liq_sum != pool.liquidity {
+        fail Error.ConservationViolation
+    }
+
+    let req_0a: blood_u256.U256 = blood_u256.checked_add(total_owed_0, pool.protocol_fees_0) catch {
+        _ => fail Error.Overflow
+    }
+    let req_0b: blood_u256.U256 = blood_u256.checked_add(req_0a, total_uncollected_0) catch {
+        _ => fail Error.Overflow
+    }
+    let req_0: blood_u256.U256 = blood_u256.checked_add(req_0b, total_principal_0) catch {
+        _ => fail Error.Overflow
+    }
+
+    let req_1a: blood_u256.U256 = blood_u256.checked_add(total_owed_1, pool.protocol_fees_1) catch {
+        _ => fail Error.Overflow
+    }
+    let req_1b: blood_u256.U256 = blood_u256.checked_add(req_1a, total_uncollected_1) catch {
+        _ => fail Error.Overflow
+    }
+    let req_1: blood_u256.U256 = blood_u256.checked_add(req_1b, total_principal_1) catch {
+        _ => fail Error.Overflow
+    }
+
+    if blood_u256.lt(pool.reserve_0, req_0) || blood_u256.lt(pool.reserve_1, req_1) {
+        fail Error.ConservationViolation
+    }
+
+    let surplus_0: blood_u256.U256 = blood_u256.checked_sub(pool.reserve_0, req_0) catch {
+        _ => fail Error.Underflow
+    }
+    let surplus_1: blood_u256.U256 = blood_u256.checked_sub(pool.reserve_1, req_1) catch {
+        _ => fail Error.Underflow
+    }
+
+    PoolConservation {
+        reserve_0: pool.reserve_0,
+        reserve_1: pool.reserve_1,
+        total_owed_0,
+        total_owed_1,
+        total_uncollected_fees_0: total_uncollected_0,
+        total_uncollected_fees_1: total_uncollected_1,
+        total_principal_0,
+        total_principal_1,
+        protocol_fees_0: pool.protocol_fees_0,
+        protocol_fees_1: pool.protocol_fees_1,
+        active_liquidity: pool.liquidity,
+        surplus_0,
+        surplus_1,
+    }
+}

@@ -1,0 +1,383 @@
+namespace blood_amm
+
+// Exact 512-bit FullMath, Uniswap v3 SqrtPriceMath, and SwapMath.
+// Every rounding direction strictly favors pool solvency (zero wei rounding leak).
+
+/// Computes `floor(a * b / denom)` with exact 512-bit intermediate precision.
+/// Fails with `Error.DivisionByZero` if `denom == 0` or `Error.Overflow` if the quotient `> U256.MAX`.
+pub fn mul_div(
+    a: blood_u256.U256,
+    b: blood_u256.U256,
+    denom: blood_u256.U256,
+) -> blood_u256.U256 fails { Error } {
+    if a.is_zero() || b.is_zero() {
+        if denom.is_zero() {
+            fail Error.DivisionByZero
+        }
+        return blood_u256.ZERO
+    }
+    let prod: blood_u256.U512 = blood_u256.widening_mul(a, b)
+    let (q, _r) = blood_u256.u512_div_rem_u256(prod, denom) catch {
+        _ => fail Error.DivisionByZero
+    }
+    if (q.w4 | q.w5 | q.w6 | q.w7) != 0 {
+        fail Error.Overflow
+    }
+    blood_u256.U256 { w0: q.w0, w1: q.w1, w2: q.w2, w3: q.w3 }
+}
+
+/// Computes `ceil(a * b / denom)` with exact 512-bit intermediate precision.
+/// Fails with `Error.DivisionByZero` if `denom == 0` or `Error.Overflow` if the rounded quotient `> U256.MAX`.
+pub fn mul_div_rounding_up(
+    a: blood_u256.U256,
+    b: blood_u256.U256,
+    denom: blood_u256.U256,
+) -> blood_u256.U256 fails { Error } {
+    if a.is_zero() || b.is_zero() {
+        if denom.is_zero() {
+            fail Error.DivisionByZero
+        }
+        return blood_u256.ZERO
+    }
+    let prod: blood_u256.U512 = blood_u256.widening_mul(a, b)
+    let (q, r) = blood_u256.u512_div_rem_u256(prod, denom) catch {
+        _ => fail Error.DivisionByZero
+    }
+    if (q.w4 | q.w5 | q.w6 | q.w7) != 0 {
+        fail Error.Overflow
+    }
+    let res: blood_u256.U256 = blood_u256.U256 { w0: q.w0, w1: q.w1, w2: q.w2, w3: q.w3 }
+    if !r.is_zero() {
+        return blood_u256.checked_add(res, blood_u256.ONE) catch {
+            _ => fail Error.Overflow
+        }
+    }
+    res
+}
+
+/// Computes `ceil(a / b)` for unsigned 256-bit integers.
+/// Fails with `Error.DivisionByZero` if `b == 0`.
+@inline
+pub fn div_rounding_up(a: blood_u256.U256, b: blood_u256.U256) -> blood_u256.U256 fails { Error } {
+    let (q, r) = blood_u256.checked_div_rem(a, b) catch {
+        _ => fail Error.DivisionByZero
+    }
+    if !r.is_zero() {
+        return blood_u256.checked_add(q, blood_u256.ONE) catch {
+            _ => fail Error.Overflow
+        }
+    }
+    q
+}
+
+/// Computes the next `sqrtPriceX96` given a token0 delta (`add == true` adds token0, moving price down;
+/// `add == false` removes token0, moving price up), always rounding up to protect pool solvency.
+pub fn get_next_sqrt_price_from_amount0_rounding_up(
+    sqrt_px96: blood_u256.U256,
+    liquidity: blood_u256.U256,
+    amount: blood_u256.U256,
+    add: bool,
+) -> blood_u256.U256 fails { Error } {
+    if sqrt_px96.is_zero() || blood_u256.gt(sqrt_px96, MAX_U160) {
+        fail Error.InvalidSqrtPrice
+    }
+    if liquidity.is_zero() {
+        fail Error.ZeroLiquidity
+    }
+    if blood_u256.gt(liquidity, MAX_U128) {
+        fail Error.LiquidityOverflow
+    }
+    if amount.is_zero() {
+        return sqrt_px96
+    }
+
+    let numerator1: blood_u256.U256 = blood_u256.shl(blood_u256.U256.from_u64(96), liquidity)
+
+    if add {
+        let prod_wide: blood_u256.U512 = blood_u256.widening_mul(amount, sqrt_px96)
+        if (prod_wide.w4 | prod_wide.w5 | prod_wide.w6 | prod_wide.w7) == 0 {
+            let product: blood_u256.U256 = blood_u256.U256 {
+                w0: prod_wide.w0,
+                w1: prod_wide.w1,
+                w2: prod_wide.w2,
+                w3: prod_wide.w3,
+            }
+            let (denom, carry) = blood_u256.overflowing_add(numerator1, product)
+            if !carry {
+                return mul_div_rounding_up(numerator1, sqrt_px96, denom)?
+            }
+        }
+        // Overflow-safe fallback: ceil(numerator1 / (floor(numerator1 / sqrt_px96) + amount))
+        let base: blood_u256.U256 = blood_u256.evm_div(numerator1, sqrt_px96)
+        let denom2: blood_u256.U256 = blood_u256.checked_add(base, amount) catch {
+            _ => fail Error.Overflow
+        }
+        return div_rounding_up(numerator1, denom2)?
+    }
+
+    let product: blood_u256.U256 = blood_u256.checked_mul(amount, sqrt_px96) catch {
+        _ => fail Error.Overflow
+    }
+    if blood_u256.le(numerator1, product) {
+        fail Error.InvalidSqrtPrice
+    }
+    let denom: blood_u256.U256 = blood_u256.checked_sub(numerator1, product) catch {
+        _ => fail Error.Underflow
+    }
+    let res: blood_u256.U256 = mul_div_rounding_up(numerator1, sqrt_px96, denom)?
+    if blood_u256.gt(res, MAX_U160) {
+        fail Error.Overflow
+    }
+    res
+}
+
+/// Computes the next `sqrtPriceX96` given a token1 delta (`add == true` adds token1, moving price up;
+/// `add == false` removes token1, moving price down), always rounding down to protect pool solvency.
+pub fn get_next_sqrt_price_from_amount1_rounding_down(
+    sqrt_px96: blood_u256.U256,
+    liquidity: blood_u256.U256,
+    amount: blood_u256.U256,
+    add: bool,
+) -> blood_u256.U256 fails { Error } {
+    if sqrt_px96.is_zero() || blood_u256.gt(sqrt_px96, MAX_U160) {
+        fail Error.InvalidSqrtPrice
+    }
+    if liquidity.is_zero() {
+        fail Error.ZeroLiquidity
+    }
+    if blood_u256.gt(liquidity, MAX_U128) {
+        fail Error.LiquidityOverflow
+    }
+    if amount.is_zero() {
+        return sqrt_px96
+    }
+
+    if add {
+        let quotient: blood_u256.U256 = if blood_u256.le(amount, MAX_U160) {
+            blood_u256.evm_div(blood_u256.shl(blood_u256.U256.from_u64(96), amount), liquidity)
+        } else {
+            mul_div(amount, Q96, liquidity)?
+        }
+        let res: blood_u256.U256 = blood_u256.checked_add(sqrt_px96, quotient) catch {
+            _ => fail Error.Overflow
+        }
+        if blood_u256.gt(res, MAX_U160) {
+            fail Error.Overflow
+        }
+        return res
+    }
+
+    let quotient: blood_u256.U256 = if blood_u256.le(amount, MAX_U160) {
+        div_rounding_up(blood_u256.shl(blood_u256.U256.from_u64(96), amount), liquidity)?
+    } else {
+        mul_div_rounding_up(amount, Q96, liquidity)?
+    }
+    if blood_u256.le(sqrt_px96, quotient) {
+        fail Error.InvalidSqrtPrice
+    }
+    blood_u256.checked_sub(sqrt_px96, quotient) catch {
+        _ => fail Error.Underflow
+    }
+}
+
+/// Computes the next `sqrtPriceX96` given an exact input amount (`zero_for_one` true: token0 in;
+/// `zero_for_one` false: token1 in).
+pub fn get_next_sqrt_price_from_input(
+    sqrt_px96: blood_u256.U256,
+    liquidity: blood_u256.U256,
+    amount_in: blood_u256.U256,
+    zero_for_one: bool,
+) -> blood_u256.U256 fails { Error } {
+    if zero_for_one {
+        return get_next_sqrt_price_from_amount0_rounding_up(sqrt_px96, liquidity, amount_in, true)?
+    }
+    get_next_sqrt_price_from_amount1_rounding_down(sqrt_px96, liquidity, amount_in, true)?
+}
+
+/// Computes the next `sqrtPriceX96` given an exact output amount (`zero_for_one` true: token1 out;
+/// `zero_for_one` false: token0 out).
+pub fn get_next_sqrt_price_from_output(
+    sqrt_px96: blood_u256.U256,
+    liquidity: blood_u256.U256,
+    amount_out: blood_u256.U256,
+    zero_for_one: bool,
+) -> blood_u256.U256 fails { Error } {
+    if zero_for_one {
+        return get_next_sqrt_price_from_amount1_rounding_down(sqrt_px96, liquidity, amount_out, false)?
+    }
+    get_next_sqrt_price_from_amount0_rounding_up(sqrt_px96, liquidity, amount_out, false)?
+}
+
+/// Computes the exact token0 delta between `sqrt_ratio_a` and `sqrt_ratio_b` for `liquidity`:
+/// `L * (sqrtB - sqrtA) / (sqrtA * sqrtB)` scaled by `2^96`.
+/// Rounds up when `round_up` is `true` (tokens owed to pool), down when `false` (tokens owed to user).
+pub fn get_amount0_delta(
+    sqrt_ratio_a: blood_u256.U256,
+    sqrt_ratio_b: blood_u256.U256,
+    liquidity: blood_u256.U256,
+    round_up: bool,
+) -> blood_u256.U256 fails { Error } {
+    if blood_u256.gt(liquidity, MAX_U128) {
+        fail Error.LiquidityOverflow
+    }
+    let lo: blood_u256.U256 = if blood_u256.le(sqrt_ratio_a, sqrt_ratio_b) { sqrt_ratio_a } else { sqrt_ratio_b }
+    let hi: blood_u256.U256 = if blood_u256.le(sqrt_ratio_a, sqrt_ratio_b) { sqrt_ratio_b } else { sqrt_ratio_a }
+    if lo.is_zero() || blood_u256.gt(hi, MAX_U160) {
+        fail Error.InvalidSqrtPrice
+    }
+    if liquidity.is_zero() || lo == hi {
+        return blood_u256.ZERO
+    }
+    let numerator1: blood_u256.U256 = blood_u256.shl(blood_u256.U256.from_u64(96), liquidity)
+    let numerator2: blood_u256.U256 = blood_u256.checked_sub(hi, lo) catch {
+        _ => fail Error.Underflow
+    }
+    if round_up {
+        let step1: blood_u256.U256 = mul_div_rounding_up(numerator1, numerator2, hi)?
+        return div_rounding_up(step1, lo)?
+    }
+    let step1: blood_u256.U256 = mul_div(numerator1, numerator2, hi)?
+    blood_u256.evm_div(step1, lo)
+}
+
+/// Computes the exact token1 delta between `sqrt_ratio_a` and `sqrt_ratio_b` for `liquidity`:
+/// `L * (sqrtB - sqrtA) / 2^96`.
+/// Rounds up when `round_up` is `true` (tokens owed to pool), down when `false` (tokens owed to user).
+pub fn get_amount1_delta(
+    sqrt_ratio_a: blood_u256.U256,
+    sqrt_ratio_b: blood_u256.U256,
+    liquidity: blood_u256.U256,
+    round_up: bool,
+) -> blood_u256.U256 fails { Error } {
+    if blood_u256.gt(liquidity, MAX_U128) {
+        fail Error.LiquidityOverflow
+    }
+    let lo: blood_u256.U256 = if blood_u256.le(sqrt_ratio_a, sqrt_ratio_b) { sqrt_ratio_a } else { sqrt_ratio_b }
+    let hi: blood_u256.U256 = if blood_u256.le(sqrt_ratio_a, sqrt_ratio_b) { sqrt_ratio_b } else { sqrt_ratio_a }
+    if blood_u256.gt(hi, MAX_U160) {
+        fail Error.InvalidSqrtPrice
+    }
+    if liquidity.is_zero() || lo == hi {
+        return blood_u256.ZERO
+    }
+    let diff: blood_u256.U256 = blood_u256.checked_sub(hi, lo) catch {
+        _ => fail Error.Underflow
+    }
+    if round_up {
+        return mul_div_rounding_up(liquidity, diff, Q96)?
+    }
+    mul_div(liquidity, diff, Q96)?
+}
+
+/// Exact Uniswap v3 `SwapMath.computeSwapStep`: computes the resulting `sqrt_ratio_next_x96`,
+/// `amount_in`, `amount_out`, and `fee_amount` for a single step toward `sqrt_ratio_target_x96`.
+pub fn compute_swap_step(
+    sqrt_ratio_current_x96: blood_u256.U256,
+    sqrt_ratio_target_x96: blood_u256.U256,
+    liquidity: blood_u256.U256,
+    amount_remaining: blood_u256.U256,
+    exact_in: bool,
+    fee_pips: u32,
+) -> SwapStepResult fails { Error } {
+    if fee_pips.to_u64() >= FEE_DENOM_PIPS {
+        fail Error.InvalidFeeTier
+    }
+    if sqrt_ratio_current_x96.is_zero() || sqrt_ratio_target_x96.is_zero() {
+        fail Error.InvalidSqrtPrice
+    }
+    if liquidity.is_zero() || amount_remaining.is_zero() || sqrt_ratio_current_x96 == sqrt_ratio_target_x96 {
+        return SwapStepResult {
+            sqrt_ratio_next_x96: sqrt_ratio_target_x96,
+            amount_in: blood_u256.ZERO,
+            amount_out: blood_u256.ZERO,
+            fee_amount: blood_u256.ZERO,
+        }
+    }
+
+    let zero_for_one: bool = blood_u256.ge(sqrt_ratio_current_x96, sqrt_ratio_target_x96)
+    let fee_u256: blood_u256.U256 = blood_u256.U256.from_u64(fee_pips.to_u64())
+    let fee_denom_u256: blood_u256.U256 = blood_u256.U256.from_u64(FEE_DENOM_PIPS)
+    let fee_comp_u256: blood_u256.U256 = blood_u256.U256.from_u64(FEE_DENOM_PIPS - fee_pips.to_u64())
+
+    let sqrt_ratio_next_x96: blood_u256.U256 = sqrt_ratio_target_x96
+    let amount_in: blood_u256.U256 = blood_u256.ZERO
+    let amount_out: blood_u256.U256 = blood_u256.ZERO
+
+    if exact_in {
+        let amount_remaining_less_fee: blood_u256.U256 = mul_div(
+            amount_remaining,
+            fee_comp_u256,
+            fee_denom_u256,
+        )?
+        amount_in = if zero_for_one {
+            get_amount0_delta(sqrt_ratio_target_x96, sqrt_ratio_current_x96, liquidity, true)?
+        } else {
+            get_amount1_delta(sqrt_ratio_current_x96, sqrt_ratio_target_x96, liquidity, true)?
+        }
+        if blood_u256.ge(amount_remaining_less_fee, amount_in) {
+            sqrt_ratio_next_x96 = sqrt_ratio_target_x96
+        } else {
+            sqrt_ratio_next_x96 = get_next_sqrt_price_from_input(
+                sqrt_ratio_current_x96,
+                liquidity,
+                amount_remaining_less_fee,
+                zero_for_one,
+            )?
+        }
+    } else {
+        amount_out = if zero_for_one {
+            get_amount1_delta(sqrt_ratio_target_x96, sqrt_ratio_current_x96, liquidity, false)?
+        } else {
+            get_amount0_delta(sqrt_ratio_current_x96, sqrt_ratio_target_x96, liquidity, false)?
+        }
+        if blood_u256.ge(amount_remaining, amount_out) {
+            sqrt_ratio_next_x96 = sqrt_ratio_target_x96
+        } else {
+            sqrt_ratio_next_x96 = get_next_sqrt_price_from_output(
+                sqrt_ratio_current_x96,
+                liquidity,
+                amount_remaining,
+                zero_for_one,
+            )?
+        }
+    }
+
+    let reached_target: bool = sqrt_ratio_target_x96 == sqrt_ratio_next_x96
+
+    if zero_for_one {
+        if !(reached_target && exact_in) {
+            amount_in = get_amount0_delta(sqrt_ratio_next_x96, sqrt_ratio_current_x96, liquidity, true)?
+        }
+        if !(reached_target && !exact_in) {
+            amount_out = get_amount1_delta(sqrt_ratio_next_x96, sqrt_ratio_current_x96, liquidity, false)?
+        }
+    } else {
+        if !(reached_target && exact_in) {
+            amount_in = get_amount1_delta(sqrt_ratio_current_x96, sqrt_ratio_next_x96, liquidity, true)?
+        }
+        if !(reached_target && !exact_in) {
+            amount_out = get_amount0_delta(sqrt_ratio_current_x96, sqrt_ratio_next_x96, liquidity, false)?
+        }
+    }
+
+    // Cap exact-output amount_out to amount_remaining (exact Uniswap v3 SwapMath guard).
+    if !exact_in && blood_u256.gt(amount_out, amount_remaining) {
+        amount_out = amount_remaining
+    }
+
+    let fee_amount: blood_u256.U256 = if exact_in && !reached_target {
+        // Did not reach target tick: absorb all remaining input above amount_in as fee.
+        blood_u256.checked_sub(amount_remaining, amount_in) catch {
+            _ => fail Error.Underflow
+        }
+    } else {
+        mul_div_rounding_up(amount_in, fee_u256, fee_comp_u256)?
+    }
+
+    SwapStepResult {
+        sqrt_ratio_next_x96,
+        amount_in,
+        amount_out,
+        fee_amount,
+    }
+}
