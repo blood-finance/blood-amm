@@ -60,6 +60,27 @@ Every cross-language benchmark runs **strict 1:1 algorithms** (identical 4×64-b
 
 ## Quickstart
 
+### Use in your Blood project
+
+Add the `caps: []` `blood_amm` library to your `package.blood`:
+
+```blood
+deps: [
+    Dep {
+        name: "blood_amm"
+        source: .Git {
+            url: "https://github.com/blood-finance/blood-amm"
+            tag: "v0.1.0"
+        }
+        caps: []
+    }
+]
+```
+
+```sh
+blood pkg lock && blood map blood_amm
+```
+
 ### 1. Run tests, sanitizers, fuzzers, and the Rust `-O3` parity harness
 
 ```sh
@@ -187,7 +208,7 @@ blood test --fuzz 5s
 
 ## Contributing & Security
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md). Concrete failing swap sequences, rounding edge cases, or invariant-violation reproducers are the highest-value contributions.
+See [AGENTS.md](AGENTS.md) (for coding agents & fast repo orientation), [CONTRIBUTING.md](CONTRIBUTING.md), and [SECURITY.md](SECURITY.md). Concrete failing swap sequences, rounding edge cases, or invariant-violation reproducers are the highest-value contributions.
 
 ## License
 
